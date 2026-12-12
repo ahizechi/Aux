@@ -4,6 +4,15 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-12
+
+An important update, so it installs by itself in the background.
+
+### Fixed
+
+- Signing in for the first time: clicking **Continue** on the setup page did nothing, because the page blocked
+  the step to Spotify's sign-in. It now goes on to Spotify.
+
 ## [0.2.0] - 2026-12-12
 
 The first public release.

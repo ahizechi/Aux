@@ -1160,7 +1160,13 @@ fn act(app: &mut App, a: Act) {
             // (filled in with the one saved) and then goes on to Spotify's sign-in.
             match auth::begin(app.main, WM_AUTH, &store::client_id()) {
                 Some(url) => {
-                    auth::open_browser(&url);
+                    // Debug builds: log the page, and AUX_NO_BROWSER leaves opening it to a test.
+                    if cfg!(debug_assertions) {
+                        eprintln!("[aux] setup page {url}");
+                    }
+                    if !(cfg!(debug_assertions) && std::env::var_os("AUX_NO_BROWSER").is_some()) {
+                        auth::open_browser(&url);
+                    }
                     app.ui.status = Status::Waiting;
                     app.ui.status_msg.clear();
                 }
@@ -1943,7 +1949,7 @@ fn main() {
             }
         }
         // One copy only: a second launch opens the running copy's flyout.
-        let _mutex = CreateMutexW(None, true, w!("Local\\AuxTrayApp-5C1E"));
+        let _mutex = CreateMutexW(None, true, &windows::core::HSTRING::from(format!("Local\\AuxTrayApp-5C1E{}", store::profile_suffix())));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(MAIN_CLASS, PCWSTR::null()) {
                 let _ = PostMessageW(Some(h), WM_SHOW, WPARAM(0), LPARAM(0));

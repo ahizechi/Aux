@@ -334,9 +334,12 @@ button.go{{font:inherit;font-weight:500;background:#fafafa;color:#111113;border:
 button.go:hover{{background:#e4e4e7}}.err{{color:#f87171;margin-top:10px;font-size:14px}}\
 .foot{{font-size:13px;color:#71717a}}</style></head><body><main>{body}</main></body></html>"
     );
+    // form-action covers where the form's answer redirects too: /go sends the browser on to
+    // Spotify's sign-in, which a bare 'self' blocks without a word.
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
-Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; font-src data:; script-src 'unsafe-inline'; form-action 'self'\r\n\
+Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; font-src data:; script-src 'unsafe-inline'; \
+form-action 'self' https://accounts.spotify.com\r\n\
 X-Frame-Options: DENY\r\nConnection: close\r\n\r\n{doc}",
         doc.len()
     )

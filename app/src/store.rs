@@ -10,16 +10,36 @@ use windows::Win32::Security::Credentials::{
 };
 use windows::Win32::System::Registry::*;
 
-const TARGET: PCWSTR = w!("Aux/SpotifyRefreshToken");
+const TARGET: &str = "Aux/SpotifyRefreshToken";
 const KEY: &str = r"Software\Aux";
+
+/// Debug builds only: AUX_PROFILE=<name> gives a copy its own registry key, sign-in, data folder
+/// and single-instance lock, so it runs as a new user beside the installed copy. "" otherwise.
+pub fn profile_suffix() -> String {
+    if !cfg!(debug_assertions) {
+        return String::new();
+    }
+    match std::env::var("AUX_PROFILE") {
+        Ok(p) if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric()) => format!("-{p}"),
+        _ => String::new(),
+    }
+}
+
+fn reg_key() -> HSTRING {
+    HSTRING::from(format!("{KEY}{}", profile_suffix()))
+}
+
+fn target() -> HSTRING {
+    HSTRING::from(format!("{TARGET}{}", profile_suffix()))
+}
 const RUN_NAME: PCWSTR = w!("Aux");
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub fn refresh_token() -> Option<String> {
-    read_token(TARGET)
+    read_token(&target())
 }
 
-fn read_token(target: PCWSTR) -> Option<String> {
+fn read_token(target: &HSTRING) -> Option<String> {
     unsafe {
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
         CredReadW(target, CRED_TYPE_GENERIC, None, &mut p).ok()?;
@@ -33,6 +53,7 @@ fn read_token(target: PCWSTR) -> Option<String> {
 }
 
 pub fn set_refresh_token(token: Option<&str>) {
+    let target = target();
     unsafe {
         match token {
             Some(t) => {
@@ -41,7 +62,7 @@ pub fn set_refresh_token(token: Option<&str>) {
                 let c = CREDENTIALW {
                     Flags: CRED_FLAGS(0),
                     Type: CRED_TYPE_GENERIC,
-                    TargetName: PWSTR(TARGET.0 as *mut u16),
+                    TargetName: PWSTR(target.as_ptr() as *mut u16),
                     Comment: PWSTR::null(),
                     LastWritten: FILETIME::default(),
                     CredentialBlobSize: (blob.len() * 2) as u32,
@@ -58,7 +79,7 @@ pub fn set_refresh_token(token: Option<&str>) {
                 }
             }
             None => {
-                let _ = CredDeleteW(TARGET, CRED_TYPE_GENERIC, None);
+                let _ = CredDeleteW(&target, CRED_TYPE_GENERIC, None);
             }
         }
     }
@@ -68,7 +89,7 @@ pub fn get_u32(name: &str, default: u32) -> u32 {
     let mut v = 0u32;
     let mut len = 4u32;
     let ok = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(KEY), &HSTRING::from(name), RRF_RT_REG_DWORD, None,
+        RegGetValueW(HKEY_CURRENT_USER, &reg_key(), &HSTRING::from(name), RRF_RT_REG_DWORD, None,
             Some(&mut v as *mut u32 as *mut _), Some(&mut len))
         .is_ok()
     };
@@ -78,7 +99,7 @@ pub fn get_u32(name: &str, default: u32) -> u32 {
 pub fn set_u32(name: &str, v: u32) {
     unsafe {
         let mut key = HKEY::default();
-        if RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(KEY), None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None,
+        if RegCreateKeyExW(HKEY_CURRENT_USER, &reg_key(), None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None,
             &mut key, None).is_ok()
         {
             let bytes = v.to_le_bytes();
@@ -92,7 +113,7 @@ fn get_str(name: &str) -> String {
     let mut buf = vec![0u16; 2048];
     let mut len = (buf.len() * 2) as u32;
     let ok = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(KEY), &HSTRING::from(name), RRF_RT_REG_SZ, None,
+        RegGetValueW(HKEY_CURRENT_USER, &reg_key(), &HSTRING::from(name), RRF_RT_REG_SZ, None,
             Some(buf.as_mut_ptr() as *mut _), Some(&mut len))
         .is_ok()
     };
@@ -102,7 +123,7 @@ fn get_str(name: &str) -> String {
 fn set_str(name: &str, v: &str) {
     unsafe {
         let mut key = HKEY::default();
-        if RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(KEY), None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None,
+        if RegCreateKeyExW(HKEY_CURRENT_USER, &reg_key(), None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None,
             &mut key, None).is_ok()
         {
             let w: Vec<u16> = v.encode_utf16().chain(std::iter::once(0)).collect();
@@ -125,7 +146,7 @@ pub fn set_client_id(id: &str) {
 fn delete_value(name: &str) {
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(KEY), None, KEY_SET_VALUE, &mut key).is_ok() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &reg_key(), None, KEY_SET_VALUE, &mut key).is_ok() {
             let _ = RegDeleteValueW(key, &HSTRING::from(name));
             let _ = RegCloseKey(key);
         }
@@ -223,5 +244,5 @@ pub fn set_start_with_windows(on: bool) {
 /// a reserved device name, which older Windows and many tools refuse as a folder.
 pub fn data_dir() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("AuxPlayer")
+    base.join(format!("AuxPlayer{}", profile_suffix()))
 }

@@ -21,6 +21,9 @@ user profile) replaced by short names in the paths Rust stores in the exe.
 - `target\debug\auxplayer.exe --preview` draws every panel and taskbar state from invented sample data into
   `..\.tmp\preview`, without signing in or playing anything. `--preview bench` times the drawing.
 - `--setup-test` runs the browser setup page on its own and prints what it receives, without contacting Spotify.
+- `AUX_PROFILE=<name>` runs a debug build as a new user beside an installed copy: its own settings, sign-in,
+  data folder and single-instance lock. `AUX_NO_BROWSER=1` prints the setup page's address instead of opening
+  it, so a test browser can open it.
 - `--update-test` runs the updater against the folder named by `AUX_INSTALL_DIR`, with `AUX_UPDATE_FEED` pointing
   at a local folder of releases and `AUX_UPDATE_KEY` adding a test signing key.
 - `cargo clippy --all-targets` should report no warnings.
