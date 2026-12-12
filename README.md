@@ -9,9 +9,12 @@ playlist, then play, pause, skip, seek, shuffle and repeat from the taskbar or t
 Spotify's own web player, so it plays what your Premium account plays.
 
 <p>
-  <img src="docs/images/flyout.png" height="300" alt="The Aux panel: a list of playlists with their covers and song counts, and below it the player with shuffle, previous, play, next and repeat buttons">
-  <img src="docs/images/songs.png" height="300" alt="A playlist opened in Aux: its songs listed by title, artist and length, with Play and Shuffle play at the top">
+  <img src="docs/images/flyout.png" height="300" alt="The Aux panel: a list of playlists with their covers and song counts, the one playing marked with a small bars icon, and below it the song playing with its cover, a progress bar, and shuffle, previous, pause, next and repeat buttons">
+  <img src="docs/images/songs.png" height="300" alt="A playlist opened in Aux: its songs listed by title, artist and length, the one playing marked with a bars icon, with Play and Shuffle play at the top">
   <img src="docs/images/settings.png" height="300" alt="Aux settings: theme, accent colour, tick boxes for Song title, Startup and Media keys, Sign out, the version number and Quit">
+</p>
+<p>
+  <img src="docs/images/widget.png" height="48" alt="The Aux player on the taskbar: the song's cover, title and artist with a progress line, and previous, pause and next buttons">
 </p>
 
 ## What you need
