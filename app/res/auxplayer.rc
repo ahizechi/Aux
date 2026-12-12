@@ -1,0 +1,6 @@
+// Icon, app manifest and version information (version.rc, which build.rs writes from Cargo.toml).
+// Compiled by build.rs with rc.exe from the Windows SDK.
+1 ICON "auxplayer.ico"
+1 24 "auxplayer.manifest"
+
+#include "version.rc"

@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Aux player</title></head>
+<body>
+<script>
+// Aux's hidden player page. It runs Spotify's Web Playback SDK (Spotify decrypts and plays the
+// audio), calls the Web API, and talks to the Rust app over chrome.webview messages. It keeps the
+// access token in memory only; the refresh token is stored by the app in Windows Credential
+// Manager and handed over at start.
+'use strict';
+// The Client ID of the person's own Spotify developer app, from the app (Aux's setup page asks
+// for it); the refresh token only works with the app it was issued for.
+let clientId = '';
+const REDIRECT = 'http://127.0.0.1:8989/login';
+const SCOPES = 'streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative';
+const DEVICE_NAME = 'Aux';
+// Spotify's own limit on a playlist's songs; also bounds the playlists list.
+const MAX_ITEMS = 10000;
+
+const send = m => window.chrome.webview.postMessage(JSON.stringify(m));
+const log = msg => send({ t: 'log', msg: String(msg) });
+let refresh = null, access = null, expires = 0, me = null;
+let player = null, deviceId = null, volume = 0.5, lastState = null, sdkLoaded = false;
+let verifier = null, authState = null, autoplay = false;
+
+// ---- Auth --------------------------------------------------------------------------------------
+const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+async function authUrl() {
+  verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  authState = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const q = new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: REDIRECT, scope: SCOPES,
+    code_challenge_method: 'S256', code_challenge: challenge, state: authState });
+  return 'https://accounts.spotify.com/authorize?' + q;
+}
+async function tokenRequest(params) {
+  const r = await fetch('https://accounts.spotify.com/api/token', { method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: clientId, ...params }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.access_token) {
+    const e = new Error(j.error_description || j.error || ('HTTP ' + r.status));
+    e.fatal = j.error === 'invalid_grant' || j.error === 'invalid_client';
+    throw e;
+  }
+  access = j.access_token;
+  expires = Date.now() + (j.expires_in || 3600) * 1000;
+  if (j.refresh_token && j.refresh_token !== refresh) { refresh = j.refresh_token; send({ t: 'refresh', token: refresh }); }
+}
+async function finishSignIn(code, state, error) {
+  if (error || !code) { status('signedOut', error === 'access_denied' ? 'Sign-in was cancelled.' : 'Sign-in failed. Try again.'); return; }
+  if (!verifier || state !== authState) { status('signedOut', 'Sign-in expired. Try again.'); return; }
+  status('connecting');
+  try { await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: verifier }); }
+  catch (e) { status('signedOut', 'Sign-in failed: ' + e.message); return; }
+  finally { verifier = null; authState = null; }
+  await start();
+}
+let refreshing = null;
+async function token() {
+  if (access && Date.now() < expires - 60000) return access;
+  if (!refresh) throw new Error('signed out');
+  if (!refreshing) refreshing = tokenRequest({ grant_type: 'refresh_token', refresh_token: refresh }).finally(() => { refreshing = null; });
+  try { await refreshing; }
+  catch (e) { if (e.fatal) signOut('Your Spotify sign-in expired. Sign in again.'); throw e; }
+  return access;
+}
+function signOut(msg) {
+  refresh = null; access = null; me = null;
+  send({ t: 'refresh', token: null });
+  if (player) { player.disconnect(); player = null; deviceId = null; }
+  lastState = null; sendState(null);
+  status('signedOut', msg || '');
+}
+function status(s, msg) { send({ t: 'status', s, msg: msg || '' }); }
+
+// ---- Web API -----------------------------------------------------------------------------------
+async function api(path, opts = {}, retried = false) {
+  const r = await fetch(path.startsWith('https:') ? path : 'https://api.spotify.com/v1/' + path,
+    { ...opts, headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' } });
+  if (r.status === 401 && !retried) { access = null; return api(path, opts, true); }
+  if (r.status === 429 && !retried) {
+    const wait = Math.min(30, Number(r.headers.get('Retry-After')) || 2);
+    await new Promise(res => setTimeout(res, wait * 1000));
+    return api(path, opts, true);
+  }
+  return r;
+}
+async function apiJson(path) {
+  const r = await api(path);
+  if (!r.ok) { const e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
+  return r.json();
+}
+function pickImage(images, want) {
+  if (!images || !images.length) return '';
+  const sized = images.filter(i => i.width).sort((a, b) => a.width - b.width);
+  return (sized.find(i => i.width >= want) || sized[sized.length - 1] || images[0]).url;
+}
+async function loadPlaylists() {
+  try {
+    if (!me) me = await apiJson('me');
+    const items = [];
+    let next = 'me/playlists?limit=50';
+    // Every playlist is listed; the bound only stops a runaway paging loop.
+    while (next && items.length < MAX_ITEMS) {
+      const page = await apiJson(next);
+      for (const p of page.items || []) {
+        if (!p) continue;
+        const own = !!(p.owner && me && p.owner.id === me.id);
+        const total = (p.tracks && p.tracks.total) ?? (p.items && p.items.total) ?? -1;
+        items.push({ id: p.id, uri: p.uri, name: p.name || 'Untitled', own, count: total, img: pickImage(p.images, 96) });
+      }
+      next = page.next;
+    }
+    send({ t: 'playlists', items, plan: (me && me.product) || '' });
+  } catch (e) { log('playlists: ' + e.message); send({ t: 'playlists', items: null, msg: 'Could not load your playlists.' }); }
+}
+async function loadTracks(id) {
+  const out = [];
+  try {
+    let next = null;
+    // The Web API calls a playlist's songs "items" since 2026; older deployments used "tracks".
+    for (const path of [`playlists/${id}/items?limit=100`, `playlists/${id}/tracks?limit=100`]) {
+      const r = await api(path);
+      if (r.status === 404 && path.includes('/items')) continue;
+      if (r.status === 403) { send({ t: 'tracks', id, items: [], readable: false }); return; }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const page = await r.json();
+      add(page); next = page.next;
+      break;
+    }
+    while (next && out.length < MAX_ITEMS) { const page = await apiJson(next); add(page); next = page.next; }
+    send({ t: 'tracks', id, items: out, readable: true });
+  } catch (e) { log('tracks: ' + e.message); send({ t: 'tracks', id, items: [], readable: false, msg: 'Could not load the songs.' }); }
+  function add(page) {
+    for (const it of page.items || []) {
+      const tr = it && (it.item || it.track);
+      if (!tr) { out.push({ name: 'Unavailable', artists: '', uri: '', ms: 0 }); continue; }
+      out.push({ name: tr.name || '', artists: (tr.artists || tr.show && [tr.show] || []).map(a => a.name).join(', '),
+        uri: tr.uri || '', ms: tr.duration_ms || 0 });
+    }
+  }
+}
+
+// ---- Player ------------------------------------------------------------------------------------
+async function start() {
+  try { await token(); } catch (e) { if (!refresh) return; status('error', 'Could not reach Spotify. Retrying…'); setTimeout(start, 15000); return; }
+  status('connecting');
+  loadPlaylists();
+  if (player) { status('ready'); return; }
+  if (!sdkLoaded) {
+    sdkLoaded = true;
+    const sc = document.createElement('script');
+    sc.src = 'https://sdk.scdn.co/spotify-player.js';
+    sc.onerror = () => { sdkLoaded = false; status('error', 'Could not load Spotify’s player. Retrying…'); setTimeout(start, 15000); };
+    document.body.appendChild(sc);
+  } else if (window.Spotify) makePlayer();
+}
+window.onSpotifyWebPlaybackSDKReady = makePlayer;
+function makePlayer() {
+  if (player || !refresh) return;
+  player = new Spotify.Player({ name: DEVICE_NAME, volume, getOAuthToken: cb => token().then(cb, () => {}) });
+  player.addListener('ready', ({ device_id }) => { deviceId = device_id; status('ready'); log('player ready');
+    if (autoplay) { autoplay = false; apiJson('me/playlists?limit=1').then(p => p.items && p.items[0] && cmd({ t: 'play', context: p.items[0].uri })); } });
+  player.addListener('not_ready', () => { deviceId = null; status('reconnecting'); });
+  // These two can't fix themselves: the app says so and offers Retry.
+  player.addListener('initialization_error', e => status('failed', 'This PC can’t run Spotify’s player: ' + e.message));
+  player.addListener('authentication_error', e => { log('auth: ' + e.message); access = null; });
+  player.addListener('account_error', () => status('failed', 'Spotify Premium is needed to play here.'));
+  player.addListener('playback_error', e => send({ t: 'error', msg: 'Couldn’t play that: ' + e.message }));
+  player.addListener('autoplay_failed', () => send({ t: 'error', msg: 'Windows blocked playback. Press play again.' }));
+  player.addListener('player_state_changed', s => { lastState = s; sendState(s); });
+  player.connect();
+}
+function sendState(s) {
+  if (!s || !s.track_window || !s.track_window.current_track) { send({ t: 'state', active: false }); setSession(null); return; }
+  const tr = s.track_window.current_track;
+  const artists = (tr.artists || []).map(a => a.name).join(', ');
+  const st = { t: 'state', active: true, paused: s.paused, pos: s.position, dur: s.duration || tr.duration_ms || 0,
+    shuffle: !!s.shuffle, repeat: s.repeat_mode || 0, ctx: (s.context && s.context.uri) || '',
+    name: tr.name || '', artists, album: (tr.album && tr.album.name) || '', uri: tr.uri || '',
+    // The playlist's copy of the song when Spotify plays a regional stand-in for it.
+    from: (tr.linked_from && tr.linked_from.uri) || '',
+    img: pickImage(tr.album && tr.album.images, 128) };
+  send(st);
+  setSession(st);
+}
+// Windows' media flyout and media keys, where WebView2 passes them on.
+function setSession(st) {
+  if (!('mediaSession' in navigator)) return;
+  navigator.mediaSession.metadata = st ? new MediaMetadata({ title: st.name, artist: st.artists, album: st.album,
+    artwork: st.img ? [{ src: st.img, sizes: '128x128', type: 'image/jpeg' }] : [] }) : null;
+  navigator.mediaSession.playbackState = !st ? 'none' : st.paused ? 'paused' : 'playing';
+}
+if ('mediaSession' in navigator) {
+  const h = { play: () => cmd({ t: 'toggle' }), pause: () => cmd({ t: 'toggle' }),
+    nexttrack: () => cmd({ t: 'next' }), previoustrack: () => cmd({ t: 'prev' }) };
+  for (const [k, f] of Object.entries(h)) { try { navigator.mediaSession.setActionHandler(k, f); } catch (_) {} }
+}
+
+const here = () => !!(lastState && lastState.track_window && lastState.track_window.current_track);
+async function playHere(body) {
+  if (!deviceId) { send({ t: 'error', msg: 'The player isn’t ready yet.' }); return; }
+  if (player) player.activateElement();
+  const r = await api('me/player/play?device_id=' + deviceId, { method: 'PUT', body: JSON.stringify(body) });
+  if (!r.ok) failed(r.status === 404 ? 'Spotify lost the player. Try again in a moment.' : 'Couldn’t start playback (HTTP ' + r.status + ').');
+  return r.ok;
+}
+// A command didn't take: say so, and send the real state again, since the app may have shown
+// the change ahead of Spotify.
+function failed(msg) { send({ t: 'error', msg }); sendState(lastState); }
+async function cmd(m) {
+  try {
+    switch (m.t) {
+      case 'init':
+        refresh = m.refresh || null; clientId = m.client || ''; volume = typeof m.volume === 'number' ? m.volume : 0.5; autoplay = !!m.autoplay;
+        if (refresh && clientId) await start(); else status('signedOut');
+        break;
+      case 'authUrl':
+        // A new app's sign-in replaces the old one: a refresh token belongs to one app.
+        if (m.client !== clientId) { refresh = null; access = null; }
+        clientId = m.client || '';
+        send({ t: 'authUrl', url: await authUrl() });
+        break;
+      case 'code': await finishSignIn(m.code, m.state, m.error); break;
+      case 'signOut': signOut(); break;
+      case 'playlists': loadPlaylists(); break;
+      case 'tracks': loadTracks(m.id); break;
+      case 'play': {
+        // Shuffle is set before playing so the first song is a random one; a device that isn't
+        // active yet can refuse it, so it is set again once playback has started.
+        let shuffled = true;
+        const setShuffle = async () => (await api(`me/player/shuffle?state=${!!m.shuffle}&device_id=${deviceId}`, { method: 'PUT' })).ok;
+        if (m.shuffle !== undefined && deviceId) shuffled = await setShuffle();
+        const body = { context_uri: m.context };
+        if (m.uri) body.offset = { uri: m.uri };
+        else if (m.offset >= 0) body.offset = { position: m.offset };
+        if (await playHere(body) && !shuffled) { await setShuffle(); if (m.shuffle && player) await player.nextTrack(); }
+        break;
+      }
+      case 'toggle':
+        if (here() && player) { player.activateElement(); await player.togglePlay(); }
+        else if (deviceId) {
+          const r = await api('me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [deviceId], play: true }) });
+          if (!r.ok) send({ t: 'error', msg: 'Nothing to resume. Pick a playlist.' });
+        }
+        break;
+      case 'next': if (here()) await player.nextTrack(); break;
+      case 'prev': if (here()) await player.previousTrack(); break;
+      case 'seek': if (here()) await player.seek(Math.max(0, Math.round(m.ms))); break;
+      case 'volume': volume = Math.min(1, Math.max(0, m.v)); if (player) await player.setVolume(volume); break;
+      // The app sends the value it shows (it changes it at once), so quick clicks can't drift.
+      case 'shuffle':
+        if (here() && deviceId && !(await api(`me/player/shuffle?state=${!!m.on}&device_id=${deviceId}`, { method: 'PUT' })).ok) failed('Couldn’t change shuffle.');
+        break;
+      case 'repeat':
+        if (here() && deviceId) {
+          const mode = ['off', 'context', 'track'][m.mode] || 'off';
+          if (!(await api(`me/player/repeat?state=${mode}&device_id=${deviceId}`, { method: 'PUT' })).ok) failed('Couldn’t change repeat.');
+        }
+        break;
+      case 'image': image(m.key, m.url, m.size); break;
+    }
+  } catch (e) { log(m.t + ': ' + e.message); }
+}
+
+// ---- Images ------------------------------------------------------------------------------------
+// Covers are fetched here (Spotify's image hosts allow it), scaled to the size the panel draws,
+// and passed to the app as raw BGRA pixels. Nothing is written to disk by the app.
+const imageQueue = []; let imageBusy = 0;
+function image(key, url, size) { imageQueue.push({ key, url, size }); pump(); }
+async function pump() {
+  while (imageBusy < 4 && imageQueue.length) {
+    const job = imageQueue.shift(); imageBusy++;
+    loadImage(job).finally(() => { imageBusy--; pump(); });
+  }
+}
+async function loadImage({ key, url, size }) {
+  try {
+    const r = await fetch(url, { mode: 'cors', credentials: 'omit' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const bmp = await createImageBitmap(await r.blob());
+    const c = new OffscreenCanvas(size, size), g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    const s = Math.min(bmp.width, bmp.height);
+    g.drawImage(bmp, (bmp.width - s) / 2, (bmp.height - s) / 2, s, s, 0, 0, size, size);
+    bmp.close();
+    const px = g.getImageData(0, 0, size, size).data;
+    for (let i = 0; i < px.length; i += 4) { const r0 = px[i]; px[i] = px[i + 2]; px[i + 2] = r0; px[i + 3] = 255; }
+    let bin = '';
+    for (let i = 0; i < px.length; i += 0x8000) bin += String.fromCharCode.apply(null, px.subarray(i, i + 0x8000));
+    send({ t: 'image', key, size, px: btoa(bin) });
+  } catch (e) { send({ t: 'image', key, size: 0, px: '' }); }
+}
+
+window.chrome.webview.addEventListener('message', e => cmd(e.data));
+send({ t: 'loaded' });
+</script>
+</body></html>

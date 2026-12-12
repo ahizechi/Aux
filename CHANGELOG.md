@@ -1,0 +1,22 @@
+# Changelog
+
+What changed in each version of Aux, newest first.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-12
+
+The first public release.
+
+### Added
+
+- A player on the Windows taskbar showing the song playing, with previous, play or pause and next. With nothing
+  playing, it offers the playlist you played last. Drag it to move it along the taskbar.
+- A panel with your playlists and their songs, and shuffle, previous, play or pause, next, repeat, a progress bar
+  and volume.
+- Setup in your browser: Aux walks you through making your own Spotify app and pasting its Client ID.
+- Light and dark themes, six accent colours, Startup, Media keys, and a choice to hide the song title on the
+  taskbar.
+- Full keyboard use of the panel, with a visible focus ring, and support for screen readers.
+- Signed updates from this repository: important ones install by themselves, and clicking the version in Settings
+  installs any newer one.

@@ -1,0 +1,54 @@
+# Building from source
+
+You need [Rust](https://rustup.rs) (stable, MSVC) and Visual Studio Build Tools with **Desktop development with C++**.
+In PowerShell, from the `app` folder:
+
+```powershell
+. .\scripts\env.ps1
+Invoke-ReleaseBuild
+```
+
+`Invoke-ReleaseBuild` (from `env.ps1`) is `cargo build --release` with your own folders (cargo's crate cache, your
+user profile) replaced by short names in the paths Rust stores in the exe.
+
+`target\release\auxplayer.exe` installs itself to `%LOCALAPPDATA%\Programs\AuxPlayer` when run. Start it with
+`--portable` to run it where it is instead (a portable copy doesn't update itself).
+
+## Trying changes
+
+`cargo build` makes a debug build, which never installs itself and prints the web player's log to the console.
+
+- `target\debug\auxplayer.exe --preview` draws every panel and taskbar state from invented sample data into
+  `..\.tmp\preview`, without signing in or playing anything. `--preview bench` times the drawing.
+- `--setup-test` runs the browser setup page on its own and prints what it receives, without contacting Spotify.
+- `--update-test` runs the updater against the folder named by `AUX_INSTALL_DIR`, with `AUX_UPDATE_FEED` pointing
+  at a local folder of releases and `AUX_UPDATE_KEY` adding a test signing key.
+- `cargo clippy --all-targets` should report no warnings.
+
+There are no automated tests yet: they would need a stand-in for Spotify's sign-in, Web API and web player.
+
+## How it works
+
+- Audio comes from Spotify's [Web Playback SDK](https://developer.spotify.com/documentation/web-playback-sdk),
+  running in a hidden Microsoft Edge WebView2 whose page (`src/engine.html`) is served from memory at
+  `https://aux.localhost/`. The panel and taskbar player are drawn with Direct2D and DirectWrite.
+- Sign-in is Spotify's PKCE flow in the system browser. `src/auth.rs` listens on `127.0.0.1:8989` while signing
+  in: `/setup` asks for the Client ID, and `/login` receives Spotify's reply. The refresh token is a Windows
+  Credential Manager generic credential named `Aux/SpotifyRefreshToken`; settings and the Client ID live under
+  `HKEY_CURRENT_USER\Software\Aux`.
+- The taskbar player is a layered child window of the taskbar that keeps to free space; the taskbar's buttons are
+  found with UI Automation on a worker thread. A tray icon stands in when the taskbar can't host it.
+- Updates come from this repository's latest GitHub release, without GitHub's API. Every 10 minutes the app reads
+  where `github.com/<repo>/releases/latest` redirects; only when that tag is newer does it download the release's
+  `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` together. The list must carry a valid ECDSA P-256 signature from a key
+  built into the app. The app installs the release by itself only when that signed list names a minimum version
+  above the one running (`release.ps1 -Mandatory` sets it, and later releases keep it); clicking the version in
+  Settings installs any newer release. The executable must match its SHA-256 in the list. The new file is swapped
+  in at once and the app restarts into it when nothing is playing and its panel is closed.
+
+## Releases
+
+Releases are built, signed and published from the maintainer's PC with `scripts\release.ps1`.
+It uploads to a draft release, checks the draft and only then publishes it, so a failed run leaves
+nothing public. Run it again to finish: a tag already on this commit is kept (with its minimum
+version) and the draft is filled again. A published release is never changed.

@@ -1,0 +1,132 @@
+# Aux
+
+**Your Spotify playlists, right on the Windows taskbar.**
+
+[![Downloads](https://raw.githubusercontent.com/ahizechi/AuxPlayer/badges/downloads.svg)](https://github.com/ahizechi/AuxPlayer/releases)
+
+Aux plays your Spotify playlists from a small player on the taskbar, so you don't need the Spotify app open. Pick a
+playlist, then play, pause, skip, seek, shuffle and repeat from the taskbar or the panel above it. It uses
+Spotify's own web player, so it plays what your Premium account plays.
+
+<p>
+  <img src="docs/images/flyout.png" height="300" alt="The Aux panel: a list of playlists with their song counts, the one playing marked with a small bars icon, and below it the song playing with its cover, a progress bar, and shuffle, previous, pause, next and repeat buttons">
+  <img src="docs/images/songs.png" height="300" alt="A playlist opened in Aux: its songs listed by title and artist, with Shuffle play at the top">
+  <img src="docs/images/settings.png" height="300" alt="Aux settings: theme, accent colour, tick boxes for Song title, Startup and Media keys, Sign out, the version number and Quit">
+</p>
+<p>
+  <img src="docs/images/widget.png" height="36" alt="The Aux taskbar player: the song's cover, title and artist with a progress line, and previous, pause and next buttons">
+</p>
+
+## What you need
+
+- Windows 10 or 11.
+- **Spotify Premium.** Spotify's web player only plays for Premium accounts.
+- A free **Spotify app** of your own, made on Spotify's developer site. Aux walks you through it the first time you
+  sign in, and it takes a couple of minutes. [Why?](#why-do-i-need-my-own-spotify-app)
+
+## Download
+
+1. Download the `.exe` from the [latest release](https://github.com/ahizechi/AuxPlayer/releases/latest).
+2. Open it. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**. Windows shows
+   this for apps from small developers that haven't paid for a code-signing certificate.
+3. Aux installs itself and appears on the taskbar. You can delete the file you downloaded.
+
+## Setup
+
+The first time, click **Sign in to Spotify** on the taskbar, then **Sign in**. A page opens in your browser and
+takes you through these steps:
+
+1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and log in with your Spotify
+   Premium account. Accept the developer terms if Spotify asks.
+2. Click **Create app** and fill it in:
+   - **App name** and **App description:** anything you like, such as "Aux".
+   - **Redirect URI:** `http://127.0.0.1:8989/login` (type it exactly, then click **Add**).
+   - **Which API/SDKs are you planning to use?** Tick **Web API** and **Web Playback SDK**.
+   - Agree to Spotify's terms and click **Save**.
+3. On your new app's page, copy the **Client ID** and paste it into the page Aux opened, then click **Continue**.
+4. Spotify asks whether Aux may use your account. Click **Agree**, and your playlists appear in Aux.
+
+You only do this once. Aux remembers your Client ID and stays signed in.
+
+**Letting someone else use Aux with your app:** in the dashboard, open your app, go to **User Management**, and add
+their name and the email address of their Spotify account. Spotify allows only a few people per app (five when this
+was written), and each of them needs Premium. Or they can make their own app the same way.
+
+## How to use it
+
+- **Open the panel:** click the player on the taskbar. If you can't see it, click the small arrow next to the clock
+  and look for the Aux icon.
+- **Play a playlist:** click it to open it, then click **Play** or **Shuffle play** at the top, or click a song.
+  Spotify only lists the songs of playlists you made yourself; you can still play or shuffle any other playlist.
+  The bars icon marks the playlist playing, and the back arrow takes you to your playlists.
+- **Control playback:** the buttons along the bottom are shuffle, previous, play or pause, next and repeat. Click or
+  drag the progress bar to jump, and click the speaker for the volume.
+- **On the taskbar:** previous, play or pause and next work without opening the panel. With nothing playing, the
+  play button starts the playlist you played last. Drag the player to move it along the taskbar.
+- **Keyboard:** your keyboard's media keys work while Aux is signed in. In the panel, **Tab** moves between
+  controls, **Enter** or **Space** presses one, the arrow keys move through lists and adjust the progress bar and
+  volume, and **Esc** goes back or closes the panel. Screen readers can read the panel.
+- **Settings** (the sliders button at the top): choose a light or dark look and a colour, then tick or untick:
+  - **Song title:** show the song's title and artist on the taskbar. Untick it for just the cover and buttons.
+  - **Startup:** start Aux with Windows.
+  - **Media keys:** let Aux take the keyboard's play, pause, next and previous keys.
+
+Aux has no search: it plays the playlists in your library. Add or arrange playlists in Spotify on your phone or the
+web, and they show up in Aux.
+
+## Updates
+
+Aux checks for new versions in the background and installs important updates by itself, restarting when nothing is
+playing. To get the newest version any time, open **Settings** and click the version number.
+
+## Privacy
+
+Aux talks only to Spotify and, to check for updates, to this repository on GitHub. It doesn't collect anything about
+you.
+
+- Your Spotify sign-in is kept by Windows in Credential Manager on your PC.
+- Music plays through Spotify's own web player inside Aux, the same player as on open.spotify.com. Aux never sees
+  or saves the audio.
+- Your Client ID, volume and settings are kept in the Windows registry on your PC.
+
+## Uninstall
+
+1. Open Aux, go to **Settings**, untick **Startup**, then click **Quit**.
+2. Press **Win + R**, paste `%LOCALAPPDATA%\Programs\AuxPlayer`, press Enter, and delete the folder that opens. Do
+   the same for `%LOCALAPPDATA%\AuxPlayer`, which holds the web player's files.
+3. To remove your sign-in: open **Credential Manager** from the Start menu, choose **Windows Credentials**, and
+   remove `Aux/SpotifyRefreshToken`.
+4. To remove its settings: press **Win + R**, type `regedit`, press Enter, go to `HKEY_CURRENT_USER\Software\Aux` and
+   delete that key.
+5. If you won't use it again, delete your app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
+
+## Questions and problems
+
+### Why do I need my own Spotify app?
+
+Spotify lets each developer app be used by only a handful of people unless Spotify approves it for wide use, which
+it doesn't do for personal projects like this one. With your own app, Aux works for you no matter how many other
+people use it.
+
+### It says the page has expired, or nothing happens after I paste the Client ID
+
+Click **Sign in** in Aux again to start over. Check that the redirect URI in your Spotify app is exactly
+`http://127.0.0.1:8989/login` and that **Web API** and **Web Playback SDK** are ticked.
+
+### Spotify says "INVALID_CLIENT" or that I'm not registered
+
+The Client ID doesn't match your app, or you signed in with a Spotify account that isn't the app's owner or listed
+under **User Management**.
+
+Something else not working? [Report it here](https://github.com/ahizechi/AuxPlayer/issues). If you've found a
+security problem, please follow [SECURITY.md](SECURITY.md) instead of posting it publicly.
+
+Developers: see [building from source](docs/building.md).
+
+## Licence
+
+Aux is free and open source under the [MIT licence](LICENSE). It uses the [Geist](https://vercel.com/font) font
+under the [SIL Open Font License](app/assets/Geist-OFL.txt).
+
+Aux isn't made, endorsed or supported by Spotify. Spotify is a trademark of Spotify AB. It's for personal,
+non-commercial use, under Spotify's [Developer Terms](https://developer.spotify.com/terms).

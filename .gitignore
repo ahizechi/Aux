@@ -1,0 +1,5 @@
+/app/target/
+/app/dist/
+*.res
+/.tmp/
+/media/
