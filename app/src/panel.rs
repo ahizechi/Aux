@@ -755,7 +755,12 @@ impl Ui {
                 self.settings(p, t, top, bottom);
             }
             _ if !lib => {
-                self.header_main(p, t, false);
+                if matches!(self.status, Status::SignedOut | Status::Waiting) {
+                    p.text("Sign in", Font::Strong, rect(EDGE, 0.0, 120.0, HEADER), t.text, Align::Left, true);
+                    self.header_main(p, t, false);
+                } else {
+                    self.header_main(p, t, true);
+                }
                 p.fill(rect(0.0, HEADER, WIDTH, 1.0), 0.0, t.line, 1.0);
                 self.signin(p, t, top, bottom);
             }
@@ -815,7 +820,7 @@ impl Ui {
 
     /// What the view holds ("Playlists", once signed in; the app's name isn't shown), the connection
     /// status while it is not connected (a list and a player already say it is) and the Settings
-    /// button. Signed out, the sign-in screen's own heading says it all.
+    /// button. Signed out, the header says "Sign in" instead (drawn by the caller).
     fn header_main(&mut self, p: &Paint, t: &Theme, status: bool) {
         if status {
             p.text("Playlists", Font::Strong, rect(EDGE, 0.0, 120.0, HEADER), t.text, Align::Left, true);
@@ -1199,46 +1204,75 @@ impl Ui {
 
     // ---- Signed out -----------------------------------------------------------------------------
 
+    /// The screen before the library: signing in, waiting for the browser, the player starting or
+    /// failing to. Laid out like the other screens: content from the top, under the header, and
+    /// the one action pinned to the foot of the flyout.
     fn signin(&mut self, p: &Paint, t: &Theme, top: f32, bottom: f32) {
+        let x = EDGE;
+        let w = ROW_END - x;
+        let mut y = top + 20.0;
+        let para = |p: &Paint, y: &mut f32, text: &str, font: Font, ink: Rgb| {
+            let h = p.g.measure(text, font, w).1.ceil();
+            p.text(text, font, rect(x, *y, w, h + 4.0), ink, Align::Left, false);
+            *y += h;
+        };
         let failed_msg;
-        let (title, body, button, act, solid): (&str, &str, Option<&str>, Act, bool) = match self.status {
+        let (title, body, action): (&str, &str, Option<(&str, Act, bool)>) = match self.status {
             Status::Waiting => (
                 "Finish in your browser",
-                "Follow the page that opened in your browser, then come back here.",
-                Some("Cancel"),
-                Act::Cancel,
-                false,
+                "Follow the page that opened in your browser. Aux signs in by itself once you\u{2019}re done.",
+                Some(("Cancel", Act::Cancel, false)),
             ),
-            Status::Starting => ("Starting\u{2026}", "Getting the player ready.", None, Act::SignIn, true),
+            Status::Starting => ("Starting\u{2026}", "Getting the player ready.", None),
             Status::Failed => {
                 failed_msg = if self.status_msg.is_empty() { "Something went wrong.".to_string() } else { self.status_msg.clone() };
-                ("The player can\u{2019}t start", failed_msg.as_str(), Some("Try again"), Act::Retry, true)
+                ("The player can\u{2019}t start", failed_msg.as_str(), Some(("Try again", Act::Retry, true)))
             }
             _ => (
-                "Sign in to Spotify",
-                "Your playlists play right here from the taskbar. You need Spotify Premium and a free Spotify app of your own; your browser walks you through it.",
-                Some("Sign in"),
-                Act::SignIn,
-                true,
+                "Your playlists, on the taskbar",
+                "Sign in once and Aux plays them right here, without the Spotify app.",
+                Some(("Sign in", Act::SignIn, true)),
             ),
         };
-        let x = EDGE;
-        let w = WIDTH - x * 2.0;
-        let bh = p.g.measure(body, Font::Body, w).1.ceil();
-        let err = (self.status == Status::SignedOut && !self.status_msg.is_empty()).then(|| self.status_msg.clone());
-        let eh = err.as_ref().map_or(0.0, |e| p.g.measure(e, Font::Small, w).1.ceil() + 10.0);
-        let total = 22.0 + 10.0 + bh + eh + if button.is_some() { 20.0 + 32.0 } else { 0.0 };
-        let mut y = top + ((bottom - top - total) / 2.0).max(16.0);
         p.text(title, Font::Title, rect(x, y, w, 22.0), t.text, Align::Left, true);
-        y += 32.0;
-        p.text(body, Font::Body, rect(x, y, w, bh + 4.0), t.muted, Align::Left, false);
-        y += bh;
-        if let Some(e) = err {
-            p.text(&e, Font::Small, rect(x, y + 10.0, w, eh), t.bad, Align::Left, false);
-            y += eh;
+        y += 30.0;
+        para(p, &mut y, body, Font::Body, t.muted);
+
+        if self.status == Status::Waiting {
+            // The same status line as the header's Connecting: a dot and a word.
+            y += 20.0;
+            p.circle(x + 3.5, y + 8.0, 3.5, t.warn, 1.0);
+            p.text("Waiting for your browser", Font::Small, rect(x + 13.0, y, w - 13.0, 16.0), t.muted, Align::Left, true);
         }
-        if let Some(label) = button {
-            let r = rect(x, y + 20.0, w, 32.0);
+
+        if self.status == Status::SignedOut {
+            // What it takes, as numbered steps like the browser page's.
+            y += 22.0;
+            p.text("You\u{2019}ll need", Font::Small, rect(x, y, w, 16.0), t.faint, Align::Left, true);
+            y += 26.0;
+            let items = [
+                ("Spotify Premium", "Free accounts can\u{2019}t play outside Spotify\u{2019}s own apps."),
+                ("A Spotify app of your own", "It\u{2019}s free. Your browser walks you through it in a couple of minutes."),
+            ];
+            let (tx, tw) = (x + 22.0 + 12.0, ROW_END - x - 22.0 - 12.0);
+            for (i, (head, note)) in items.iter().enumerate() {
+                let n = rect(x, y, 22.0, 22.0);
+                p.fill(n, 6.0, t.track, 1.0);
+                p.text(&(i + 1).to_string(), Font::Label, n, t.text, Align::Center, true);
+                p.text(head, Font::BodyMedium, rect(tx, y, tw, 22.0), t.text, Align::Left, true);
+                let nh = p.g.measure(note, Font::Small, tw).1.ceil();
+                p.text(note, Font::Small, rect(tx, y + 23.0, tw, nh + 4.0), t.muted, Align::Left, false);
+                y += 23.0 + nh + 16.0;
+            }
+            if !self.status_msg.is_empty() {
+                y += 2.0;
+                let msg = self.status_msg.clone();
+                para(p, &mut y, &msg, Font::Small, t.bad);
+            }
+        }
+
+        if let Some((label, act, solid)) = action {
+            let r = rect(x, bottom - EDGE - 32.0, w, 32.0);
             if solid {
                 p.fill(r, 6.0, if self.hot(act) { t.text.mix(t.bg, 0.15) } else { t.text }, 1.0);
                 p.text(label, Font::Label, r, t.bg, Align::Center, true);
