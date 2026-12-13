@@ -2116,5 +2116,9 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Release the windows' Direct2D objects now, while the process is whole. Left to the
+        // thread-local's destructor, they are released during process exit, after Direct3D's
+        // worker threads have gone, and that release fails (0xC000000D, logged as a crash).
+        APP.with(|c| drop(c.borrow_mut().take()));
     }
 }
