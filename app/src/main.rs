@@ -23,7 +23,7 @@ mod updating;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
@@ -811,8 +811,13 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 });
                 LRESULT(0)
             }
-            // Right-click does nothing (left to DefWindowProc, it would reach the taskbar's menu).
-            WM_RBUTTONDOWN | WM_RBUTTONUP | WM_CONTEXTMENU => LRESULT(0),
+            // Right-click offers only Quit. Handled here: left to DefWindowProc, it would reach
+            // the taskbar's own menu.
+            WM_RBUTTONUP => {
+                quit_menu();
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN | WM_CONTEXTMENU => LRESULT(0),
             WM_SETCURSOR => {
                 let dragging = with(|a| a.band.as_ref().is_some_and(|b| b.dragging)).unwrap_or(false);
                 SetCursor(LoadCursorW(None, if dragging { IDC_SIZEWE } else { IDC_ARROW }).ok());
@@ -1423,6 +1428,54 @@ fn finish_drag(app: &mut App) {
     invalidate(app.panel);
 }
 
+/// The widget's and tray icon's right-click menu, which holds only Quit. A native menu, like the
+/// taskbar's own, drawn light or dark to match the taskbar. Not called while the app's state is
+/// borrowed: the menu runs its own message loop.
+fn quit_menu() {
+    let Some((main, dark)) = with(|a| {
+        if panel_visible(a) {
+            hide_panel(a);
+        }
+        (a.main, !a.taskbar_light)
+    }) else {
+        return;
+    };
+    const QUIT: usize = 1;
+    unsafe {
+        menu_theme(dark);
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit Aux"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // The menu closes when focus leaves it only if its owner is in front.
+        let _ = SetForegroundWindow(main);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, main, None);
+        let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        if cmd.0 as usize == QUIT {
+            let _ = PostMessageW(Some(main), WM_QUIT_APP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Sets the app's popup menus light or dark. Windows has no public switch for this: uxtheme's
+/// SetPreferredAppMode (ordinal 135) and FlushMenuThemes (136), present since Windows 10 1903.
+/// Where they are missing the menu keeps Windows' light look.
+fn menu_theme(dark: bool) {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let mode = GetProcAddress(ux, PCSTR(135 as *const u8));
+        let flush = GetProcAddress(ux, PCSTR(136 as *const u8));
+        if let (Some(mode), Some(flush)) = (mode, flush) {
+            let mode: extern "system" fn(i32) -> i32 = std::mem::transmute(mode);
+            let flush: extern "system" fn() = std::mem::transmute(flush);
+            mode(if dark { 2 } else { 3 }); // ForceDark, ForceLight
+            flush();
+        }
+    }
+}
+
 // ---- Window procedures ------------------------------------------------------------------------
 
 extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1431,10 +1484,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             WM_TRAY => {
                 let event = (lparam.0 & 0xFFFF) as u32;
                 match event {
-                    // Either click opens the flyout; Settings holds everything else.
-                    NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => {
+                    // A click opens the flyout; right-click offers Quit, as on the widget.
+                    NIN_SELECT | NIN_KEYSELECT => {
                         with(toggle_panel);
                     }
+                    WM_CONTEXTMENU => quit_menu(),
                     _ => {}
                 }
                 LRESULT(0)
@@ -1892,6 +1946,9 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        if install::enabled() && !tool && install::is_installed() {
+            install::add_to_start_menu();
+        }
         #[cfg(debug_assertions)]
         {
             let args: Vec<String> = std::env::args().collect();

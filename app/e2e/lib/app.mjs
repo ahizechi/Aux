@@ -91,8 +91,9 @@ export async function resetProfile(driver) {
 }
 
 /// One run of the app. `signedIn` stores a refresh token from the fake first, as if the user
-/// had signed in before.
-export async function launch({ driver, fake, signedIn = false, settings = {} }) {
+/// had signed in before. `exe` runs a copy of the build from elsewhere, and `env` adds AUX_
+/// variables (an install folder, say).
+export async function launch({ driver, fake, signedIn = false, settings = {}, exe = EXE, env: extra = {} }) {
   if (!existsSync(EXE)) throw new Error(`${EXE} is missing: run "cargo build" in app/ first.`);
   // Media keys stay with any installed copy unless a test turns them on.
   if (regValue('MediaKeys') === null) setRegValue('MediaKeys', 0);
@@ -104,8 +105,8 @@ export async function launch({ driver, fake, signedIn = false, settings = {} }) 
   const args = `--host-resolver-rules="${chromiumRules(fake.port)}" --ignore-certificate-errors-spki-list=${fake.spkiHash}`;
   // Any AUX_ variable present counts as set (AUX_AUTOPLAY="" still autoplays), so none is inherited.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^AUX_/i.test(k)));
-  const proc = spawn(EXE, [], {
-    env: { ...env, AUX_PROFILE: PROFILE, AUX_NO_BROWSER: '1', AUX_ARGS: args },
+  const proc = spawn(exe, [], {
+    env: { ...env, ...extra, AUX_PROFILE: PROFILE, AUX_NO_BROWSER: '1', AUX_ARGS: args },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   const app = new App(proc, driver);

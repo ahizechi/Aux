@@ -58,6 +58,46 @@ pub fn place_self() -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// The Start menu's Programs folder. Debug builds use AUX_START_MENU, never the real one.
+fn start_menu_dir() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        return std::env::var_os("AUX_START_MENU").map(PathBuf::from);
+    }
+    unsafe {
+        use windows::Win32::UI::Shell::{FOLDERID_Programs, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+        let p = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None).ok()?;
+        let dir = p.to_string().ok().map(PathBuf::from);
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+        dir
+    }
+}
+
+/// Puts "Aux" in the Start menu, pointing at the installed copy, so Windows search finds it and
+/// it can be started again after Quit (the widget is otherwise the only way in). Made again at
+/// the next start if it is removed. Needs COM initialised on this thread.
+pub fn add_to_start_menu() {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let (Some(dir), Some(target)) = (start_menu_dir(), exe()) else { return };
+    let link = dir.join("Aux.lnk");
+    if link.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    unsafe {
+        let Ok(sl) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return };
+        let _ = sl.SetPath(&HSTRING::from(target.as_os_str()));
+        if let Some(folder) = target.parent() {
+            let _ = sl.SetWorkingDirectory(&HSTRING::from(folder.as_os_str()));
+        }
+        let _ = sl.SetDescription(&HSTRING::from("Play your Spotify playlists from the taskbar"));
+        if let Ok(file) = sl.cast::<IPersistFile>() {
+            let _ = file.Save(&HSTRING::from(link.as_os_str()), true);
+        }
+    }
+}
+
 /// Removes what an earlier update or install left beside the installed copy.
 pub fn clean_up() {
     if let Some(target) = exe() {

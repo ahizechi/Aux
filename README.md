@@ -29,7 +29,11 @@ Spotify's own web player, so it plays what your Premium account plays.
 1. Download the `.exe` from the [latest release](https://github.com/ahizechi/Aux/releases/latest).
 2. Open it. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**. Windows shows
    this for apps from small developers that haven't paid for a code-signing certificate.
-3. Aux installs itself and appears on the taskbar. You can delete the file you downloaded.
+3. Aux installs itself, adds itself to the Start menu and appears on the taskbar. You can delete the file you
+   downloaded.
+
+To quit, right-click Aux on the taskbar and choose **Quit Aux**. To start it again, search for **Aux** in the Start
+menu.
 
 ## Setup
 
@@ -94,9 +98,11 @@ you.
 1. Open Aux, go to **Settings**, untick **Startup**, then click **Quit**.
 2. Press **Win + R**, paste `%LOCALAPPDATA%\Programs\AuxPlayer`, press Enter, and delete the folder that opens. Do
    the same for `%LOCALAPPDATA%\AuxPlayer`, which holds the web player's files.
-3. To remove your sign-in: open **Credential Manager** from the Start menu, choose **Windows Credentials**, and
+3. Press **Win + R**, paste `%APPDATA%\Microsoft\Windows\Start Menu\Programs`, press Enter, and delete the
+   `Aux` shortcut.
+4. To remove your sign-in: open **Credential Manager** from the Start menu, choose **Windows Credentials**, and
    remove `Aux/SpotifyRefreshToken`.
-4. To remove its settings: press **Win + R**, type `regedit`, press Enter, go to `HKEY_CURRENT_USER\Software\Aux` and
+5. To remove its settings: press **Win + R**, type `regedit`, press Enter, go to `HKEY_CURRENT_USER\Software\Aux` and
    delete that key.
 5. If you won't use it again, delete your app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
 

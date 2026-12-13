@@ -17,7 +17,8 @@ Invoke-ReleaseBuild
 `Invoke-ReleaseBuild` (from `env.ps1`) is `cargo build --release` with your own folders (cargo's crate cache, your
 user profile) replaced by short names in the paths Rust stores in the exe.
 
-`target\release\auxplayer.exe` installs itself to `%LOCALAPPDATA%\Programs\AuxPlayer` when run. Start it with
+`target\release\auxplayer.exe` installs itself to `%LOCALAPPDATA%\Programs\AuxPlayer` when run, and the installed
+copy adds an `Aux` shortcut to the Start menu if there isn't one. Start it with
 `--portable` to run it where it is instead (a portable copy doesn't update itself).
 
 ## Trying changes
@@ -31,7 +32,9 @@ user profile) replaced by short names in the paths Rust stores in the exe.
   data folder, Startup entry and single-instance lock. `AUX_NO_BROWSER=1` prints the setup page's address instead of opening
   it, so a test browser can open it.
 - `--update-test` runs the updater against the folder named by `AUX_INSTALL_DIR`, with `AUX_UPDATE_FEED` pointing
-  at a local folder of releases and `AUX_UPDATE_KEY` adding a test signing key.
+  at a local folder of releases and `AUX_UPDATE_KEY` adding a test signing key. A debug build started from the
+  `AUX_INSTALL_DIR` folder acts as the installed copy and puts its Start menu shortcut in `AUX_START_MENU` (none
+  without it).
 - `cargo clippy --all-targets` should report no warnings.
 
 ## Tests
