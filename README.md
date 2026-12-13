@@ -2,7 +2,7 @@
 
 **Your Spotify playlists, right on the Windows taskbar.**
 
-[![Downloads](https://raw.githubusercontent.com/ahizechi/AuxPlayer/badges/downloads.svg)](https://github.com/ahizechi/AuxPlayer/releases)
+[![Downloads](https://raw.githubusercontent.com/ahizechi/Aux/badges/downloads.svg)](https://github.com/ahizechi/Aux/releases)
 
 Aux plays your Spotify playlists from a small player on the taskbar, so you don't need the Spotify app open. Pick a
 playlist, then play, pause, skip, seek, shuffle and repeat from the taskbar or the panel above it. It uses
@@ -26,7 +26,7 @@ Spotify's own web player, so it plays what your Premium account plays.
 
 ## Download
 
-1. Download the `.exe` from the [latest release](https://github.com/ahizechi/AuxPlayer/releases/latest).
+1. Download the `.exe` from the [latest release](https://github.com/ahizechi/Aux/releases/latest).
 2. Open it. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**. Windows shows
    this for apps from small developers that haven't paid for a code-signing certificate.
 3. Aux installs itself and appears on the taskbar. You can delete the file you downloaded.
@@ -118,7 +118,7 @@ Click **Sign in** in Aux again to start over. Check that the redirect URI in you
 The Client ID doesn't match your app, or you signed in with a Spotify account that isn't the app's owner or listed
 under **User Management**.
 
-Something else not working? [Report it here](https://github.com/ahizechi/AuxPlayer/issues). If you've found a
+Something else not working? [Report it here](https://github.com/ahizechi/Aux/issues). If you've found a
 security problem, please follow [SECURITY.md](SECURITY.md) instead of posting it publicly.
 
 Developers: see [building from source](docs/building.md).

@@ -1,7 +1,13 @@
 # Building from source
 
 You need [Rust](https://rustup.rs) (stable, MSVC) and Visual Studio Build Tools with **Desktop development with C++**.
-In PowerShell, from the `app` folder:
+Clone it into a folder with any name but `Aux`, which Windows reserves:
+
+```powershell
+git clone https://github.com/ahizechi/Aux AuxPlayer
+```
+
+Then in PowerShell, from the `app` folder:
 
 ```powershell
 . .\scripts\env.ps1

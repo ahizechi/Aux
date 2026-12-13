@@ -34,7 +34,7 @@ $ErrorActionPreference = 'Stop'
 $app = Split-Path $PSScriptRoot -Parent
 $root = Split-Path $app -Parent
 Set-Location $app
-$repo = 'ahizechi/AuxPlayer'
+$repo = 'ahizechi/Aux'
 . (Join-Path $PSScriptRoot 'release-github.ps1')
 
 function Step([string]$text) { Write-Host ''; Write-Host "== $text" }

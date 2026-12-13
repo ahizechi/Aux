@@ -4,7 +4,7 @@ version = "0.2.2"
 edition = "2021"
 description = "Tray app that plays your Spotify playlists through Spotify's own web player"
 license = "MIT"
-repository = "https://github.com/ahizechi/AuxPlayer"
+repository = "https://github.com/ahizechi/Aux"
 publish = false
 
 [[bin]]
