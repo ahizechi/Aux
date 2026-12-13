@@ -1,0 +1,12 @@
+{
+  "name": "auxplayer-e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end tests: the real Aux debug build against a local fake Spotify.",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 --test-timeout=240000 tests/"
+  },
+  "devDependencies": {
+    "playwright-core": "1.63.0"
+  }
+}

@@ -15,6 +15,10 @@ What changed in each version of Aux, newest first.
 - Screen readers: a playlist's **Play** button is now called "Play playlist", apart from the player's Play, and
   "Could not load your playlists." is read out when the list can't load.
 
+### Added
+
+- End-to-end tests (`app/e2e`) that run the real app against a local stand-in for Spotify.
+
 ## [0.2.1] - 2026-12-12
 
 An important update, so it installs by itself in the background.

@@ -1,0 +1,134 @@
+// e2e: the real Aux debug build, signed in, playing through a local fake of Spotify's Web API
+// and Web Playback SDK (Spotify Connect state kept by the fake; no audio).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { ID, ROLE, STATE_CHECKED, VK, regValue, until } from '../lib/app.mjs';
+import { suite } from '../lib/suite.mjs';
+
+const t = suite();
+const play = () => t.fake.playback;
+const lastPlay = () => {
+  const r = t.fake.find('PUT', '/v1/me/player/play').at(-1);
+  return r && { device: r.query.device_id, ...JSON.parse(r.body) };
+};
+const waitPlayback = (check, what) => until(() => { const p = play(); return p && check(p) && p; }, what);
+
+async function signedInWithDevice(settings = {}) {
+  const app = await t.start({ signedIn: true, settings });
+  await app.waitFor('Playlist 1, 5 songs');
+  await until(() => t.fake.device, 'the player to register its device with Spotify');
+  return app;
+}
+
+test('Play on a playlist starts it from the first song on Aux’s own device, and the flyout follows', async () => {
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.waitFor('Song 1.5 by Artist 5');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+  assert.deepEqual(lastPlay(), { device: t.fake.device.id, context_uri: 'spotify:playlist:pl0000', offset: { position: 0 } });
+  await app.waitFor('Song 1.1 by Artist 1, playing');
+  await app.waitName(ID.toggle, 'Pause');
+  await app.press(ID.back);
+  await app.waitFor('Playlist 1, 5 songs, playing');
+  // The taskbar widget's play-again button remembers it.
+  await until(() => regValue('LastPlaylist') === 'spotify:playlist:pl0000', 'LastPlaylist to be saved');
+  assert.equal(regValue('LastTrack'), 'spotify:track:t0x0');
+});
+
+test('picking a song plays the playlist from that song', async () => {
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press('Song 1.3 by Artist 3');
+  await waitPlayback(p => p.index === 2, 'the third song to play');
+  assert.deepEqual(lastPlay(), { device: t.fake.device.id, context_uri: 'spotify:playlist:pl0000', offset: { position: 2 } });
+  await app.waitFor('Song 1.3 by Artist 3, playing');
+});
+
+test('Shuffle play turns shuffle on before the first song', async () => {
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press('Shuffle play');
+  await waitPlayback(p => !p.paused, 'playback to start');
+  assert.equal(play().shuffle, true);
+  assert.equal(lastPlay().offset, undefined, 'Spotify picks the first song');
+  const shuffle = await until(async () => { const c = await app.control(ID.shuffle); return c && (c.state & STATE_CHECKED) && c; }, 'Shuffle to show as on');
+  assert.equal(shuffle.role, ROLE.check);
+});
+
+test('pause, play, next, previous, shuffle and repeat reach Spotify and the flyout shows its state', async () => {
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+
+  await app.press(ID.toggle);
+  await waitPlayback(p => p.paused, 'Spotify to pause');
+  await app.waitFor('Play');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'Spotify to play again');
+  await app.waitFor('Pause');
+
+  await app.press(ID.next);
+  await waitPlayback(p => p.index === 1, 'the next song');
+  await app.waitFor('Song 1.2 by Artist 2, playing');
+  await app.press(ID.prev);
+  await waitPlayback(p => p.index === 0, 'the previous song');
+  await app.waitFor('Song 1.1 by Artist 1, playing');
+
+  await app.press(ID.shuffle);
+  await waitPlayback(p => p.shuffle, 'Spotify to shuffle');
+  await app.press(ID.shuffle);
+  await waitPlayback(p => !p.shuffle, 'Spotify to stop shuffling');
+
+  const values = [];
+  for (const want of ['context', 'track', 'off']) {
+    await app.press(ID.repeat);
+    await waitPlayback(p => p.repeat === want, `repeat ${want}`);
+    values.push((await app.control(ID.repeat)).value);
+  }
+  assert.deepEqual(values, ['Playlist', 'Song', 'Off']);
+});
+
+test('the position and volume sliders move with the keyboard and reach Spotify', async () => {
+  const app = await signedInWithDevice({ Volume: 50 });
+  // The slider is a loudness position: 50% is -30 dB, a gain of 0.0316.
+  assert.ok(Math.abs(t.fake.device.volume - 0.0316) < 0.0005, `the player starts at 50% (gain ${t.fake.device.volume})`);
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+  await app.press(ID.toggle);
+  await waitPlayback(p => p.paused, 'Spotify to pause');
+
+  const before = play().position;
+  await app.key(VK.tab); // keyboard mode, as when a user tabs in
+  await app.focus(ID.seek);
+  await app.key(VK.right);
+  await waitPlayback(p => p.index === 0 && p.paused && Math.abs(p.position - (before + 5000)) < 1500, 'a 5 s seek forward in the same, paused song');
+  let seen;
+  await until(async () => /^0:0[4-6] of 3:20$/.test(seen = (await app.control(ID.seek)).value), 'Position to read 0:05 of 3:20').catch(e => { throw new Error(e.message + ' (it reads ' + seen + ')'); });
+
+  await app.press(ID.volumeMenu);
+  const slider = await app.waitFor(ID.volume);
+  assert.equal(slider.role, ROLE.slider);
+  await app.key(VK.tab);
+  await app.focus(slider.id);
+  await app.key(VK.right);
+  // 55% is -27 dB, a gain of 0.0447 (a linear slider would send 0.55).
+  await until(() => Math.abs(t.fake.device.volume - 0.0447) < 0.0005, 'the player’s gain to be 0.0447 (55%)');
+  assert.equal((await app.control(ID.volume)).value, '55%');
+  await app.hide();
+  await until(() => regValue('Volume') === 55, 'the volume to be saved');
+});
+
+test('a command Spotify refuses is shown and the flyout goes back to Spotify’s state', async () => {
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+  t.fake.fail('PUT', '/v1/me/player/shuffle', 500);
+  await app.press(ID.shuffle);
+  await app.waitStatus('Couldn’t change shuffle.');
+  await until(async () => ((await app.control(ID.shuffle)).state & STATE_CHECKED) === 0, 'Shuffle to show as off again');
+  assert.equal(play().shuffle, false);
+});

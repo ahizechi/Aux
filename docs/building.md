@@ -22,13 +22,36 @@ user profile) replaced by short names in the paths Rust stores in the exe.
   `..\.tmp\preview`, without signing in or playing anything. `--preview bench` times the drawing.
 - `--setup-test` runs the browser setup page on its own and prints what it receives, without contacting Spotify.
 - `AUX_PROFILE=<name>` runs a debug build as a new user beside an installed copy: its own settings, sign-in,
-  data folder and single-instance lock. `AUX_NO_BROWSER=1` prints the setup page's address instead of opening
+  data folder, Startup entry and single-instance lock. `AUX_NO_BROWSER=1` prints the setup page's address instead of opening
   it, so a test browser can open it.
 - `--update-test` runs the updater against the folder named by `AUX_INSTALL_DIR`, with `AUX_UPDATE_FEED` pointing
   at a local folder of releases and `AUX_UPDATE_KEY` adding a test signing key.
 - `cargo clippy --all-targets` should report no warnings.
 
-There are no automated tests yet: they would need a stand-in for Spotify's sign-in, Web API and web player.
+## Tests
+
+The end-to-end tests in `app/e2e` run the real debug build as the `e2e` profile, beside any installed copy, against
+a local stand-in for Spotify: its sign-in, Web API, web player script and cover images, served over HTTPS by
+`lib/fake-spotify.mjs`. Chromium's `--host-resolver-rules` (through `AUX_ARGS`) sends Spotify's hosts there and
+blocks every other host, so nothing reaches the real Spotify and nothing plays. Sign-in runs in a real headless
+Chromium. The flyout is driven the way a screen reader drives it, through its accessibility object
+(`lib/driver.ps1`).
+
+```powershell
+cd app
+cargo build
+cd e2e
+npm ci
+npm test
+```
+
+They need Node 22 or later, OpenSSL (Git for Windows has it) and Playwright's Chromium build 1243, which
+`npx playwright-core install chromium` downloads if it is missing. A run takes about a minute; the flyout and
+the taskbar widget of the test copy appear on screen while it runs. Set `AUX_E2E_VERBOSE=1` to see the app's
+log.
+
+They don't cover the taskbar widget, the media keys or the updater, and the stand-in can't show how the real
+Spotify behaves; `--update-test` covers the updater by hand.
 
 ## How it works
 

@@ -3,7 +3,7 @@
 //! playlist played under HKCU\Software\Aux, and the Start-with-Windows entry. Nothing else is written by the app;
 //! the web view keeps its own profile folder (see engine.rs).
 
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Security::Credentials::{
     CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
@@ -13,8 +13,8 @@ use windows::Win32::System::Registry::*;
 const TARGET: &str = "Aux/SpotifyRefreshToken";
 const KEY: &str = r"Software\Aux";
 
-/// Debug builds only: AUX_PROFILE=<name> gives a copy its own registry key, sign-in, data folder
-/// and single-instance lock, so it runs as a new user beside the installed copy. "" otherwise.
+/// Debug builds only: AUX_PROFILE=<name> gives a copy its own registry key, sign-in, data folder,
+/// Startup entry and single-instance lock, so it runs as a new user beside the installed copy. "" otherwise.
 pub fn profile_suffix() -> String {
     if !cfg!(debug_assertions) {
         return String::new();
@@ -32,7 +32,9 @@ fn reg_key() -> HSTRING {
 fn target() -> HSTRING {
     HSTRING::from(format!("{TARGET}{}", profile_suffix()))
 }
-const RUN_NAME: PCWSTR = w!("Aux");
+fn run_name() -> HSTRING {
+    HSTRING::from(format!("Aux{}", profile_suffix()))
+}
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub fn refresh_token() -> Option<String> {
@@ -205,7 +207,7 @@ pub fn starts_with_windows() -> bool {
     let mut buf = [0u16; 1024];
     let mut len = (buf.len() * 2) as u32;
     let ok = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), RUN_NAME, RRF_RT_REG_SZ, None,
+        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), &run_name(), RRF_RT_REG_SZ, None,
             Some(buf.as_mut_ptr() as *mut _), Some(&mut len))
         .is_ok()
     };
@@ -216,7 +218,7 @@ pub fn starts_with_windows() -> bool {
 /// download), points it at this one.
 pub fn repoint_start_with_windows() {
     let set = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), RUN_NAME, RRF_RT_REG_SZ, None, None, None).is_ok()
+        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), &run_name(), RRF_RT_REG_SZ, None, None, None).is_ok()
     };
     if set && !starts_with_windows() {
         set_start_with_windows(true);
@@ -232,9 +234,9 @@ pub fn set_start_with_windows(on: bool) {
         if on {
             let v: Vec<u16> = exe_command().encode_utf16().chain(std::iter::once(0)).collect();
             let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-            let _ = RegSetValueExW(key, RUN_NAME, None, REG_SZ, Some(bytes));
+            let _ = RegSetValueExW(key, &run_name(), None, REG_SZ, Some(bytes));
         } else {
-            let _ = RegDeleteValueW(key, RUN_NAME);
+            let _ = RegDeleteValueW(key, &run_name());
         }
         let _ = RegCloseKey(key);
     }
