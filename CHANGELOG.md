@@ -4,6 +4,15 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-13
+
+An important update, so it installs by itself in the background.
+
+### Changed
+
+- The sign-in screen is laid out like the rest of Aux: what you need to sign in, read from the top, with the
+  **Sign in** button at the foot of the panel.
+
 ## [0.2.3] - 2026-12-13
 
 ### Added
