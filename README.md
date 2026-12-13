@@ -14,7 +14,7 @@ Spotify's own web player, so it plays what your Premium account plays.
   <img src="docs/images/settings.png" height="300" alt="Aux settings: theme, accent colour, tick boxes for Song title, Startup and Media keys, Sign out, the version number and Quit">
 </p>
 <p>
-  <img src="docs/images/widget.png" height="48" alt="The Aux player on the taskbar: the song's cover, title and artist with a progress line, and previous, pause and next buttons">
+  <img src="docs/images/widget.png" height="47" alt="The Aux player on the taskbar: the song's cover, title and artist with a progress line, and previous, pause and next buttons">
 </p>
 
 ## What you need
