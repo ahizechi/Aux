@@ -10,6 +10,11 @@ What changed in each version of Aux, newest first.
   quiet and the top half still makes a difference. 100% is as loud as before; a volume set before sounds
   quieter, so turn it up once.
 
+### Fixed
+
+- Screen readers: a playlist's **Play** button is now called "Play playlist", apart from the player's Play, and
+  "Could not load your playlists." is read out when the list can't load.
+
 ## [0.2.1] - 2026-12-12
 
 An important update, so it installs by itself in the background.

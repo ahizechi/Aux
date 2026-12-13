@@ -531,7 +531,8 @@ impl Ui {
                 (name, Button, None)
             }
             Act::Back => (s("Back"), Button, None),
-            Act::PlayAll => (s("Play"), Button, None),
+            // Not "Play": the player's own button has that name.
+            Act::PlayAll => (s("Play playlist"), Button, None),
             Act::ShuffleAll => (s("Shuffle play"), Button, None),
             Act::Settings => (s("Settings"), Button, None),
             Act::Theme(i) => {
@@ -570,7 +571,8 @@ impl Ui {
             return Some(t.clone());
         }
         match self.status {
-            Status::Ready => None,
+            // The list's own note when the playlists couldn't load: it is all that is shown.
+            Status::Ready => self.playlists.as_ref().map_or(self.playlists_msg.clone(), |_| None),
             Status::Connecting => Some("Connecting".into()),
             Status::Waiting => Some("Finish signing in in your browser".into()),
             Status::Starting => Some("Starting".into()),
