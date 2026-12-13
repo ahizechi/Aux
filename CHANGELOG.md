@@ -4,6 +4,17 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-13
+
+### Added
+
+- Right-click Aux on the taskbar to quit: the menu holds only **Quit Aux**.
+- Aux is in the Start menu, so after quitting you can search for **Aux** to start it again.
+
+### Fixed
+
+- Quitting no longer leaves a crash report in Windows' error log.
+
 ## [0.2.2] - 2026-12-13
 
 An important update, so it installs by itself in the background.
