@@ -4,6 +4,12 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Changed
+
+- Volume follows loudness: each step of the slider is the same change in loudness, so the lowest settings are
+  quiet and the top half still makes a difference. 100% is as loud as before; a volume set before sounds
+  quieter, so turn it up once.
+
 ## [0.2.1] - 2026-12-12
 
 An important update, so it installs by itself in the background.
