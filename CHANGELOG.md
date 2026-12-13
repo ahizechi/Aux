@@ -4,8 +4,15 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
+An important update, so it installs by itself in the background.
+
 ### Changed
 
+- Updates: Aux's GitHub page is moving from github.com/ahizechi/AuxPlayer to github.com/ahizechi/Aux, and
+  this version finds updates at either address. Earlier versions can't follow the move, so this one installs
+  by itself first.
 - Volume follows loudness: each step of the slider is the same change in loudness, so the lowest settings are
   quiet and the top half still makes a difference. 100% is as loud as before; a volume set before sounds
   quieter, so turn it up once.

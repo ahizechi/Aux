@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use windows::core::HSTRING;
@@ -29,7 +30,13 @@ use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersio
 
 use crate::{http, json};
 
-pub const REPOSITORY: &str = "ahizechi/AuxPlayer";
+/// Where releases are, newest name first. The repository was called AuxPlayer up to 0.2.1;
+/// copies of those versions find it through GitHub's redirect from the old name, and this one
+/// asks the old name when the new one doesn't exist yet. Keep the old name until no copy older
+/// than 0.2.2 can be left.
+const REPOSITORIES: [&str; 2] = ["ahizechi/Aux", "ahizechi/AuxPlayer"];
+/// Which of REPOSITORIES last named the latest release: its files are downloaded from there.
+static FOUND_IN: AtomicUsize = AtomicUsize::new(0);
 /// Public keys allowed to sign releases: BCRYPT_ECCPUBLIC_BLOBs (P-256), base64. The private key
 /// stays with the maintainer (scripts/new-release-key.ps1).
 const RELEASE_KEYS: &[&str] = &["RUNTMSAAAABmnb8AxMTZk0BgRsSX6BRjA5iAwSdBpxaAWTAFtUTciDe3SMv69AiUPkdgZ/02C9xU0rQky4rZKyuy5Fmz/ode"];
@@ -271,16 +278,23 @@ fn feed_get(feed: &Path, url: &str, limit: u64) -> Result<Got, String> {
     let text = std::fs::read_to_string(feed.join("latest.json")).ok();
     let tag = text.and_then(|t| json::parse(&t)?.get("tag_name")?.str().map(str::to_string));
     let Some(tag) = tag else { return Ok(Got::Status(404)) };
-    if url == format!("https://github.com/{REPOSITORY}/releases/latest") {
-        return Ok(Got::Redirect(format!("https://github.com/{REPOSITORY}/releases/tag/{tag}")));
+    // `repo` in latest.json says which name the feed answers to, as before and after a rename.
+    let repo = text_repo(feed).unwrap_or_else(|| REPOSITORIES[0].to_string());
+    if url == format!("https://github.com/{repo}/releases/latest") {
+        return Ok(Got::Redirect(format!("https://github.com/{repo}/releases/tag/{tag}")));
     }
-    let base = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/");
+    let base = format!("https://github.com/{repo}/releases/download/{tag}/");
     let Some(name) = url.strip_prefix(&base) else { return Ok(Got::Status(404)) };
     match std::fs::read(feed.join(name)) {
         Ok(b) if b.len() as u64 <= limit => Ok(Got::Body(b)),
         Ok(_) => Err("GitHub sent more than expected, so the update was stopped.".into()),
         Err(_) => Ok(Got::Status(404)),
     }
+}
+
+fn text_repo(feed: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(feed.join("latest.json")).ok()?;
+    json::parse(&text)?.get("repo")?.str().map(str::to_string)
 }
 
 fn get(url: &str, limit: u64) -> Result<Got, String> {
@@ -295,24 +309,33 @@ fn get(url: &str, limit: u64) -> Result<Got, String> {
 /// address, even for unchanged answers) regular checks from several PCs on one connection would use up.
 /// None when there is no release yet.
 pub fn latest_version() -> Result<Option<Version>, String> {
-    let url = format!("https://github.com/{REPOSITORY}/releases/latest");
-    let got = match update_feed() {
-        Some(feed) => feed_get(&feed, &url, 0)?,
-        None => https_get(&url, 0, false)?,
-    };
-    match got {
-        Got::Redirect(to) => {
-            let tag = to.strip_prefix(&format!("https://github.com/{REPOSITORY}/releases/tag/"));
-            Ok(tag.and_then(Version::parse))
+    for (i, repo) in REPOSITORIES.iter().enumerate() {
+        let url = format!("https://github.com/{repo}/releases/latest");
+        let got = match update_feed() {
+            Some(feed) => feed_get(&feed, &url, 0)?,
+            None => https_get(&url, 0, false)?,
+        };
+        match got {
+            Got::Redirect(to) => {
+                let Some(tag) = to.strip_prefix(&format!("https://github.com/{repo}/releases/tag/")) else {
+                    // The old name redirects to the new one, which was asked first.
+                    return Ok(None);
+                };
+                FOUND_IN.store(i, Ordering::Relaxed);
+                return Ok(Version::parse(tag));
+            }
+            // No such repository (yet, or any more), or no release in it: try the other name.
+            Got::Status(404) => continue,
+            _ => return Err("GitHub couldn't say whether there's an update. Try again later.".into()),
         }
-        Got::Status(404) => Ok(None),
-        _ => Err("GitHub couldn't say whether there's an update. Try again later.".into()),
     }
+    Ok(None)
 }
 
 /// Where `version`'s release keeps `name`.
 fn release_file(version: Version, name: &str) -> String {
-    format!("https://github.com/{REPOSITORY}/releases/download/v{version}/{name}")
+    let repo = REPOSITORIES[FOUND_IN.load(Ordering::Relaxed).min(REPOSITORIES.len() - 1)];
+    format!("https://github.com/{repo}/releases/download/v{version}/{name}")
 }
 
 /// One of `version`'s release files, up to `limit` bytes.
