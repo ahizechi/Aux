@@ -4,6 +4,17 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-14
+
+An important update, so it installs by itself in the background.
+
+### Fixed
+
+- The player on the taskbar could end up at the top of the screen, where it couldn't be dragged back. It now
+  always goes back into the taskbar.
+- The player could stop answering clicks and drags while it still showed on the taskbar. It now takes them
+  again within a few seconds.
+
 ## [0.2.4] - 2026-12-13
 
 An important update, so it installs by itself in the background.
