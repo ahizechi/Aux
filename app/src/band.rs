@@ -228,6 +228,29 @@ impl Band {
             let _ = SetParent(self.hwnd, Some(tray));
         }
         self.rescan = true;
+        if !self.in_taskbar() {
+            // Outside the taskbar its taskbar coordinates would be screen coordinates, and it
+            // would show at the top of the screen. Hidden instead: the tray icon stands in, and
+            // the next update tries again.
+            #[cfg(debug_assertions)]
+            eprintln!("[aux] couldn't put the widget in the taskbar: {:?}", windows::core::Error::from_thread());
+            self.hide();
+        }
+    }
+
+    /// Whether the widget is inside the current taskbar. It isn't when Windows refused to put it
+    /// there, or when the taskbar was made again without it.
+    pub fn in_taskbar(&self) -> bool {
+        taskbar().is_some_and(|t| unsafe { GetParent(self.hwnd) }.is_ok_and(|p| p == t))
+    }
+
+    fn hide(&mut self) {
+        self.left = None;
+        self.dragging = false;
+        self.press = None;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
     }
 
     /// The taskbar's contents may have changed (an app opened or closed): look again.
@@ -259,7 +282,28 @@ impl Band {
     /// A cheap check for other windows in the taskbar moving (the notification area growing, a
     /// widget appearing). True if the place should be worked out again.
     pub fn taskbar_changed(&mut self) -> bool {
-        self.window_spans() != self.windows_seen
+        !self.in_taskbar() || self.covered() || self.window_spans() != self.windows_seen
+    }
+
+    /// Whether a window in the taskbar is stacked above the widget and over it, such as the
+    /// taskbar's own content (it spans the whole taskbar): the widget would still show, but the
+    /// pointer would go to the taskbar, so it could be neither clicked nor dragged.
+    fn covered(&self) -> bool {
+        let mut me = RECT::default();
+        unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool() || GetWindowRect(self.hwnd, &mut me).is_err() {
+                return false;
+            }
+            let mut above = GetWindow(self.hwnd, GW_HWNDPREV).ok();
+            while let Some(h) = above.filter(|h| !h.is_invalid()) {
+                let mut r = RECT::default();
+                if IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() && r.left < me.right && r.right > me.left && r.top < me.bottom && r.bottom > me.top {
+                    return true;
+                }
+                above = GetWindow(h, GW_HWNDPREV).ok();
+            }
+        }
+        false
     }
 
     pub fn alive(&self) -> bool {
@@ -272,7 +316,7 @@ impl Band {
 
     /// Whether it has found its place in the taskbar and shown itself.
     pub fn placed(&self) -> bool {
-        self.left.is_some()
+        self.left.is_some() && self.in_taskbar()
     }
 
     /// The widget's rectangle on screen, for placing the flyout above it.
@@ -352,6 +396,12 @@ impl Band {
     }
     /// Lays out, places and draws the widget.
     pub fn update(&mut self, g: &Gfx, now: &Playing, shown: &Shown, cover_px: Option<(u32, &[u8])>, style: Style) {
+        if !self.in_taskbar() {
+            self.attach();
+            if !self.in_taskbar() {
+                return;
+            }
+        }
         let dpi = unsafe { GetDpiForWindow(self.tray) };
         self.scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
         let s = self.scale;
