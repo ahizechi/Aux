@@ -103,6 +103,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
     authorize: 'allow',
     faults: [],
     holds: [],
+    lags: [],
     requests: [],
     devices: new Map(),
     play: null,
@@ -124,6 +125,8 @@ export async function startFakeSpotify({ certDir, clientId }) {
       s.holds.push({ method, path, arrives, until: new Promise(r => { release = r; }) });
       return release;
     },
+    /// How long the player takes to make each of the next shuffle and repeat changes, in ms.
+    lag(...ms) { s.lags.push(...ms); },
     /// Something other than a playlist of the library starts on Aux's device, from a phone say:
     /// `context` is what Spotify names as its source (null for none).
     playElsewhere(context, song) { Object.assign(s.play, { context, extra: song, pos: 0, at: Date.now(), paused: false }); push(); },
@@ -354,14 +357,16 @@ export async function startFakeSpotify({ certDir, clientId }) {
       if (!s.play && !deviceOk(q.device_id)) return apiError(res, 404, 'No active device found');
       if (p.endsWith('shuffle')) {
         if (!s.play) { s.pendingShuffle = q.state === 'true'; return send(res, 204, ''); }
-        s.play.shuffle = q.state === 'true';
       } else {
         if (!['off', 'context', 'track'].includes(q.state)) return apiError(res, 400, 'Invalid state');
         if (!s.play) return apiError(res, 404, 'No active device found');
-        s.play.repeat = q.state;
       }
-      push();
-      return send(res, 204, '');
+      // As the real one does (seen 2026-12-23): it answers before the player has made the change,
+      // and the change sets both, the other one as it was when this arrived.
+      const both = { shuffle: s.play.shuffle, repeat: s.play.repeat };
+      if (p.endsWith('shuffle')) both.shuffle = q.state === 'true'; else both.repeat = q.state;
+      setTimeout(() => { if (s.play) { Object.assign(s.play, both); push(); } }, s.lags.shift() ?? 40);
+      return send(res, 200, '');
     }
     apiError(res, 404, 'Service not found');
   }

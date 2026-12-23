@@ -4,6 +4,11 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Fixed
+
+- Shuffle and repeat pressed quickly, or one right after the other, could still end on the wrong choice. 0.3.2 fixed
+  only some of these cases.
+
 ## [0.3.2] - 2026-12-23
 
 ### Fixed

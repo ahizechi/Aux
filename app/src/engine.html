@@ -20,6 +20,8 @@ const send = m => window.chrome.webview.postMessage(JSON.stringify(m));
 const log = msg => send({ t: 'log', msg: String(msg) });
 let refresh = null, access = null, expires = 0, me = null;
 let player = null, deviceId = null, volume = 0.5, lastState = null, sdkLoaded = false;
+// Shuffle and repeat changes on their way to the player (see setMode).
+const pending = {}; let modes = Promise.resolve(), stateSeen = () => {};
 // The slider is a position (0 to 1); the player takes a linear gain, which hearing doesn't
 // follow: 1% to 5% would be +14 dB and 50% to 100% only +6 dB. Each step is the same change in
 // loudness instead, over 60 dB: 1% is -59 dB, 50% is -30 dB, 100% is full volume.
@@ -242,7 +244,7 @@ function makePlayer() {
   player.addListener('account_error', () => status('failed', 'Spotify Premium is needed to play here.'));
   player.addListener('playback_error', e => send({ t: 'error', msg: 'Couldn’t play that: ' + e.message }));
   player.addListener('autoplay_failed', () => send({ t: 'error', msg: 'Windows blocked playback. Press play again.' }));
-  player.addListener('player_state_changed', s => { lastState = s; sendState(s); });
+  player.addListener('player_state_changed', s => { lastState = s; sendState(s); stateSeen(); });
   player.connect();
 }
 function sendState(s) {
@@ -250,7 +252,8 @@ function sendState(s) {
   const tr = s.track_window.current_track;
   const artists = (tr.artists || []).map(a => a.name).join(', ');
   const st = { t: 'state', active: true, paused: s.paused, pos: s.position, dur: s.duration || tr.duration_ms || 0,
-    shuffle: !!s.shuffle, repeat: s.repeat_mode || 0, ctx: (s.context && s.context.uri) || '',
+    // What was just asked for, until the player has it.
+    shuffle: pending.shuffle ? pending.shuffle.value : !!s.shuffle, repeat: pending.repeat ? pending.repeat.value : s.repeat_mode || 0, ctx: (s.context && s.context.uri) || '',
     name: tr.name || '', artists, album: (tr.album && tr.album.name) || '', uri: tr.uri || '',
     // The playlist's copy of the song when Spotify plays a regional stand-in for it.
     from: (tr.linked_from && tr.linked_from.uri) || '',
@@ -288,16 +291,34 @@ async function resumeHere() {
 // A command didn't take: say so, and send the real state again, since the app may have shown
 // the change ahead of Spotify.
 function failed(msg) { send({ t: 'error', msg }); sendState(lastState); }
-// Shuffle and repeat changes go to Spotify one at a time: two at once can arrive in the wrong
-// order. One already replaced by a later press when its turn comes isn't sent. Returns whether
-// it took (or no longer matters).
-const newest = {}; let modes = Promise.resolve();
-function setMode(kind, state) {
-  const mine = newest[kind] = {};
-  const turn = modes.then(async () => newest[kind] !== mine
-    || (await api(`me/player/${kind}?state=${state}&device_id=${deviceId}`, { method: 'PUT' })).ok || newest[kind] !== mine);
-  modes = turn.catch(() => {});
-  return turn;
+// Shuffle and repeat go to Spotify one change at a time, each once the player shows the one
+// before: Spotify answers before the player has made a change, and every change sets both, so one
+// sent too soon can be undone by the other. One replaced by a later press by its turn isn't sent,
+// nor one the player already has, unless `always`. Returns whether it took (or no longer matters).
+const REPEAT = ['off', 'context', 'track'];
+const has = (kind, value) => value === (kind === 'shuffle' ? !!lastState.shuffle : lastState.repeat_mode || 0);
+async function setMode(kind, value, always) {
+  const mine = pending[kind] = { value }, before = modes;
+  let done; modes = new Promise(r => { done = r; });
+  try {
+    await before;
+    if (pending[kind] !== mine) return true;
+    const change = here() && !has(kind, value);
+    if (!change && !always) return true;
+    const state = kind === 'repeat' ? REPEAT[value] : value;
+    const ok = (await api(`me/player/${kind}?state=${state}&device_id=${deviceId}`, { method: 'PUT' })).ok;
+    // The player usually shows it within 0.1 s; after 2 s it is taken not to have.
+    for (const end = Date.now() + 2000; ok && change && here() && !has(kind, value) && Date.now() < end;) {
+      await new Promise(r => { stateSeen = r; setTimeout(r, 2000); });
+    }
+    return ok || pending[kind] !== mine;
+  } finally {
+    done();
+    if (pending[kind] === mine) {
+      delete pending[kind];
+      if (here() && !has(kind, value)) sendState(lastState);
+    }
+  }
 }
 async function cmd(m) {
   try {
@@ -321,11 +342,11 @@ async function cmd(m) {
         // Shuffle is set before playing so the first song is a random one; a device that isn't
         // active yet can refuse it, so it is set again once playback has started.
         let shuffled = true;
-        if (m.shuffle !== undefined && deviceId) shuffled = await setMode('shuffle', !!m.shuffle);
+        if (m.shuffle !== undefined && deviceId) shuffled = await setMode('shuffle', !!m.shuffle, true);
         const body = { context_uri: m.context };
         if (m.uri) body.offset = { uri: m.uri };
         else if (m.offset >= 0) body.offset = { position: m.offset };
-        if (await playHere(body) && !shuffled) { await setMode('shuffle', !!m.shuffle); if (m.shuffle && player) await player.nextTrack(); }
+        if (await playHere(body) && !shuffled) { await setMode('shuffle', !!m.shuffle, true); if (m.shuffle && player) await player.nextTrack(); }
         break;
       }
       case 'toggle':
@@ -344,7 +365,7 @@ async function cmd(m) {
         if (here() && deviceId && !(await setMode('shuffle', !!m.on))) failed('Couldn’t change shuffle.');
         break;
       case 'repeat':
-        if (here() && deviceId && !(await setMode('repeat', ['off', 'context', 'track'][m.mode] || 'off'))) failed('Couldn’t change repeat.');
+        if (here() && deviceId && !(await setMode('repeat', REPEAT[m.mode] ? m.mode : 0))) failed('Couldn’t change repeat.');
         break;
       case 'image': image(m.key, m.url, m.size); break;
     }

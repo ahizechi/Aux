@@ -171,3 +171,37 @@ test('repeat pressed quickly ends on the last choice, and only that one follows 
   assert.equal((await app.control(ID.repeat)).value, 'Off');
   assert.deepEqual(t.fake.find('PUT', '/v1/me/player/repeat').map(r => r.query.state), ['context', 'off']);
 });
+
+// Spotify answers a shuffle or repeat change before its player has made it, and each change sets
+// both, so one sent too soon after another can be undone by it.
+test('shuffle pressed twice quickly ends as it began when the player is slow to make the first change', async () => {
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+  t.fake.lag(400, 20);
+  await app.press(ID.shuffle);
+  await app.press(ID.shuffle);
+  await until(() => t.fake.find('PUT', '/v1/me/player/shuffle').length === 2, 'both changes to be sent');
+  await new Promise(r => setTimeout(r, 700)); // both made
+  assert.equal(play().shuffle, false);
+  assert.equal((await app.control(ID.shuffle)).state & STATE_CHECKED, 0, 'Shuffle shows as off');
+});
+
+test('shuffle and repeat pressed together both stay, and neither flicks back on the way', async () => {
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+  t.fake.lag(400, 20, 300);
+  await app.press(ID.shuffle);
+  await app.press(ID.repeat);
+  await app.press(ID.repeat);
+  const seen = new Set();
+  for (const end = Date.now() + 1500; Date.now() < end;) {
+    const shuffle = (await app.control(ID.shuffle)).state & STATE_CHECKED;
+    seen.add(`${shuffle ? 'on' : 'off'}, ${(await app.control(ID.repeat)).value}`);
+  }
+  assert.deepEqual({ shuffle: play().shuffle, repeat: play().repeat }, { shuffle: true, repeat: 'track' });
+  assert.deepEqual([...seen], ['on, Song']);
+});
