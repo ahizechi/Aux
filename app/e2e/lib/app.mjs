@@ -217,6 +217,9 @@ export class App {
   /// Waits until the widget is shown in the taskbar, and returns where.
   placed(opts) { return until(async () => { const b = await this.band(); return b.inTaskbar && b.visible && b; }, 'the widget to show in the taskbar', opts); }
   drag(dx) { return this.driver.cmd(`drag ${this.pid} ${dx}`); }
+  /// Drags it through these offsets in pixels. `extra`: 'lost' (the last move comes with the button
+  /// already up, and no release) or 'rclick' (a right-click halfway).
+  dragPath(offsets, extra = '') { return this.driver.cmd(`dragpath ${this.pid} ${offsets.join(',')} ${extra}`); }
   /// Clicks the widget `at` layout units from its left edge, or from its right edge when negative.
   clickBand(at) { return this.driver.cmd(`click ${this.pid} ${at}`); }
 }

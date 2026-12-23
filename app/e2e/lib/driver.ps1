@@ -79,6 +79,8 @@ public static class AuxDriver {
     [StructLayout(LayoutKind.Sequential)]
     struct GUITHREADINFO { public int size, flags; public IntPtr active, focus, capture, menuOwner, moveSize, caret; public RECT caretRect; }
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+    [DllImport("user32.dll")] static extern IntPtr SetCapture(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ReleaseCapture();
     struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
     struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y, priv; }
     delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -429,6 +431,54 @@ public static class AuxDriver {
         return info.Substring(0, info.Length - 1) + ",\"held\":" + B(held) + ",\"path\":[" + path + "]}";
     }
 
+    /// Presses the widget in its middle and takes the pointer through `offsets` (pixels from there),
+    /// then lets go, or with `lost` keeps moving with the button up and no release, as when Windows
+    /// swallowed it. `path` is as in Drag, `ms` how long Aux took over each move.
+    static string DragPath(uint pid, int[] offsets, bool lost, bool rclick) {
+        IntPtr b = MustBand(pid);
+        RECT r; GetWindowRect(b, out r);
+        int y = (r.B - r.T) / 2, startX = (r.L + r.R) / 2;
+        Send(b, WM_MOUSEMOVE, IntPtr.Zero, L(startX - r.L, y));
+        Send(b, WM_LBUTTONDOWN, (IntPtr)1, L(startX - r.L, y));
+        var path = new StringBuilder(); var ms = new StringBuilder();
+        for (int k = 0; k < offsets.Length; k++) {
+            GetWindowRect(b, out r);
+            bool up = lost && k == offsets.Length - 1;
+            // A right-click halfway; posted, as a menu would hold this thread up.
+            if (rclick && k == offsets.Length / 2) { PostMessageW(b, WM_RBUTTONUP, IntPtr.Zero, L(startX - r.L, y)); Thread.Sleep(200); }
+            var sw = Stopwatch.StartNew();
+            Send(b, WM_MOUSEMOVE, (IntPtr)(up ? 0 : 1), L(startX + offsets[k] - r.L, y));
+            ms.Append(k > 0 ? "," : "").Append(sw.Elapsed.TotalMilliseconds.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
+            GetWindowRect(b, out r);
+            var a = new POINT(r.L, r.T); ScreenToClient(tray, ref a);
+            path.Append(k > 0 ? "," : "").Append(a.X);
+        }
+        uint owner;
+        var gui = new GUITHREADINFO(); gui.size = Marshal.SizeOf(typeof(GUITHREADINFO));
+        bool held = GetGUIThreadInfo(GetWindowThreadProcessId(b, out owner), ref gui) && gui.capture == b;
+        if (!lost) Send(b, WM_LBUTTONUP, IntPtr.Zero, L(startX + offsets[offsets.Length - 1] - r.L, y));
+        string info = BandInfo(pid);
+        IntPtr menu = Find("#32768", pid);
+        return info.Substring(0, info.Length - 1) + ",\"menu\":" + B(menu != IntPtr.Zero && IsWindowVisible(menu)) + ",\"held\":" + B(held) + ",\"path\":[" + path + "],\"ms\":[" + ms + "]}";
+    }
+
+    // Another program's widget in the taskbar. `hold` gives it the mouse, as while it is dragged.
+    static IntPtr neighbour;
+    static string Neighbour(int left, int width, bool hold) {
+        return OnShell(() => {
+            if (!IsWindow(neighbour))
+                neighbour = CreateWindowExW(0, "BUTTON", "Neighbour", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, left, 0, width, TASKBAR_H, tray, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
+            SetWindowPos(neighbour, IntPtr.Zero, left, 0, width, TASKBAR_H, SWP_NOACTIVATE); // to the front
+            if (hold) SetCapture(neighbour); else ReleaseCapture();
+            return NeighbourInfo();
+        });
+    }
+
+    /// Where it is, and whether it is still the taskbar's front window.
+    static string NeighbourInfo() {
+        return "{\"span\":" + Span(neighbour) + ",\"front\":" + B(FindWindowExW(tray, IntPtr.Zero, null, null) == neighbour) + "}";
+    }
+
     /// Clicks the widget `at` layout units from its left edge, or from its right edge when negative.
     static string Click(uint pid, double at) {
         IntPtr b = MustBand(pid);
@@ -554,6 +604,10 @@ public static class AuxDriver {
             case "detach": SetParent(MustBand(uint.Parse(arg)), IntPtr.Zero); return "{\"ok\":true}";
             case "band": return BandInfo(uint.Parse(arg));
             case "drag": return Drag(uint.Parse(args[0]), int.Parse(args[1]));
+            case "dragpath": return DragPath(uint.Parse(args[0]), Array.ConvertAll(args[1].Split(','), int.Parse), args.Length > 2 && args[2] == "lost", args.Length > 2 && args[2] == "rclick");
+            // What the widget answers when Windows asks whether a click on it activates the taskbar (3: no).
+            case "mouseactivate": return "{\"answer\":" + (long)Send(MustBand(uint.Parse(arg)), 0x21, tray, (IntPtr)(1 | WM_LBUTTONDOWN << 16)) + "}";
+            case "neighbour": return arg == "" ? OnShell(() => NeighbourInfo()) : Neighbour(int.Parse(args[0]), int.Parse(args[1]), args.Length > 2 && args[2] == "hold");
             case "click": return Click(uint.Parse(args[0]), double.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture));
             case "rclick": return RightClick(uint.Parse(arg));
             // Picks the open menu's first item with the keyboard.

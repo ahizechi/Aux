@@ -47,6 +47,8 @@ const BTN: f32 = 28.0;
 const GAP: f32 = 8.0;
 /// How far (layout units) the pointer must travel before a press becomes a drag.
 const DRAG_SLOP: i32 = 4;
+/// How much nearer (in layout units) another free gap must be before a drag hops over to it.
+const HOP: f32 = 24.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
@@ -258,6 +260,11 @@ impl Band {
         self.rescan = true;
     }
 
+    /// Whether a lookup has answered since the widget was made.
+    pub fn knows_buttons(&self) -> bool {
+        self.buttons.is_some()
+    }
+
     /// A lookup finished: use its buttons. True if there were new ones.
     pub fn take_buttons(&mut self) -> bool {
         let Some(found) = FOUND.lock().ok().and_then(|mut f| f.take()) else { return false };
@@ -336,6 +343,28 @@ impl Band {
         r
     }
 
+    /// Whether something else in the taskbar has the mouse: another program's widget is being
+    /// dragged, perhaps across this one. Then this one stays put, and makes room once it is let go.
+    /// (Windows in one taskbar share their input, so the taskbar's thread knows who has the mouse.)
+    fn other_dragging(&self) -> bool {
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        unsafe {
+            let mut next = GetWindow(self.tray, GW_CHILD).ok();
+            while let Some(h) = next.filter(|h| !h.is_invalid()) {
+                if h != self.hwnd
+                    && GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gui).is_ok()
+                    && !gui.hwndCapture.is_invalid()
+                    && gui.hwndCapture != self.hwnd
+                    && IsChild(self.tray, gui.hwndCapture).as_bool()
+                {
+                    return true;
+                }
+                next = GetWindow(h, GW_HWNDNEXT).ok();
+            }
+        }
+        false
+    }
+
     /// Other visible windows inside the taskbar, as spans in taskbar pixels: the notification
     /// area and other programs' widgets. Explorer's own containers span most of it and are left
     /// out; their buttons come from `button_spans`.
@@ -370,6 +399,8 @@ impl Band {
 
     /// The free left edge nearest to `want` for a widget `w` pixels wide, keeping a small gap
     /// from everything else in the taskbar. With no free gap wide enough it stays at `want`.
+    /// During a drag it leaves the gap it is in only for one that is clearly nearer: held about
+    /// halfway between two, it would otherwise flicker from one to the other.
     fn free_spot(&mut self, want: i32, w: i32) -> i32 {
         let gap = (6.0 * self.scale).round() as i32;
         let tray_w = self.tray_client().right;
@@ -388,10 +419,13 @@ impl Band {
         if tray_w > x {
             free.push((x, tray_w));
         }
+        let here = self.left.filter(|_| self.dragging);
+        let keep = (HOP * self.scale).round() as i32;
         free.iter()
             .filter(|&&(a, b)| b - a >= w)
-            .map(|&(a, b)| want.clamp(a, b - w))
-            .min_by_key(|&p| (p - want).abs())
+            .map(|&(a, b)| (want.clamp(a, b - w), here.is_some_and(|x| (a..=b - w).contains(&x))))
+            .min_by_key(|&(p, here)| (p - want).abs() - if here { keep } else { 0 })
+            .map(|(p, _)| p)
             .unwrap_or_else(|| want.clamp(0, (tray_w - w).max(0)))
     }
 
@@ -424,17 +458,20 @@ impl Band {
         if self.buttons.is_none() {
             return;
         }
+        let wait = self.other_dragging();
         let left = match self.left {
-            Some(l) if !self.dirty && w == self.placed_w && !self.dragging => l,
-            _ if self.dragging => self.left.unwrap_or(0),
+            Some(l) if self.dragging || wait || (!self.dirty && w == self.placed_w) => l,
             _ => self.free_spot(self.want.unwrap_or(0), w),
         };
-        self.dirty = false;
+        self.dirty = wait;
         self.placed_w = w;
         self.left = Some(left);
         self.size = (w, h);
+        // To the front only from under something: other widgets put themselves in front too, and
+        // the two would take turns for ever.
+        let order = if !self.visible() || (!wait && self.covered()) { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER };
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), left, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), left, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | order);
         }
         self.draw(g, now, shown, cover_px, style, w_dip, h as f32 / s);
     }
@@ -558,6 +595,11 @@ impl Band {
         let r = self.screen_rect();
         let over = (r.left..r.right).contains(&screen.x) && (r.top..r.bottom).contains(&screen.y);
         over.then(|| self.hit(x))
+    }
+
+    /// Whether a button press is still held, dragging or not.
+    pub fn pressed(&self) -> bool {
+        self.press.is_some()
     }
 
     pub fn mouse_leave(&mut self) -> bool {

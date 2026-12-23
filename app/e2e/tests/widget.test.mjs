@@ -85,6 +85,81 @@ test('while it is dragged the widget only shows where it can stay, so letting go
   await until(() => Math.abs(Number(regValue('BandX')) * scale - over.left) <= 1, 'the place it shows at to be saved');
 });
 
+test('a drag follows the pointer exactly, pixel for pixel, where the taskbar is free', async () => {
+  const app = await t.start();
+  const { left } = await app.placed();
+  const offsets = Array.from({ length: 60 }, (_, i) => -5 - i * 2);
+  const moved = await app.dragPath(offsets);
+  assert.deepEqual(moved.path, offsets.map(d => left + d));
+});
+
+test('held halfway between two free places, the widget doesn’t flicker from one to the other', async () => {
+  const app = await t.start();
+  const b = await app.placed();
+  const w = width(b), gap = Math.round(6 * w / 180), { buttons } = t.taskbar;
+  // Where the free place left of the buttons and the one right of them are equally near.
+  const middle = Math.round((buttons[0][0] - gap - w + buttons.at(-1)[1] + gap) / 2) - b.left;
+  // A hand that isn't quite still.
+  const { path } = await app.dragPath([-20, middle + 40, ...Array.from({ length: 30 }, (_, i) => middle + (i % 2 ? 3 : -3))]);
+  const hops = path.slice(2).filter((x, i) => Math.abs(x - path[i + 1]) > w).length;
+  assert.ok(hops <= 1, `the widget jumped across the buttons ${hops} times: ${path}`);
+});
+
+test('a release Windows never delivered doesn’t leave the widget stuck to the pointer', async () => {
+  const app = await t.start();
+  const b = await app.placed();
+  const moved = await app.dragPath([-40, -80, -140], 'lost');
+  assert.equal(moved.left, b.left - 80, 'the widget followed the pointer with no button down');
+  assert.equal(moved.held, false, 'the widget kept the mouse from everything else');
+  await until(() => regValue('BandX') !== null, 'the place to be saved');
+});
+
+test('a right-click during a drag neither opens the menu nor ends the drag', async () => {
+  const app = await t.start();
+  const { left } = await app.placed();
+  const moved = await app.dragPath([-20, -40, -60, -80], 'rclick');
+  assert.equal(moved.menu, false, 'the Quit menu opened in the middle of a drag');
+  assert.equal(moved.held, true);
+  assert.equal(moved.left, left - 80);
+});
+
+test('a click on the widget doesn’t take the keyboard from the program in use', async () => {
+  const app = await t.start();
+  await app.placed();
+  assert.equal((await t.driver.cmd(`mouseactivate ${app.pid}`)).answer, 3, 'Windows would activate the taskbar');
+});
+
+test('another program’s widget dragged across Aux doesn’t push it away; left there, Aux makes room and comes back', async () => {
+  const app = await t.start();
+  const b = await reachable(app, 'at start');
+  await t.driver.cmd('neighbour 20 60');
+  await t.driver.cmd(`neighbour ${b.left + 30} 60 hold`);
+  // Longer than Aux waits between looks at the taskbar (3 s).
+  for (const end = Date.now() + 4000; Date.now() < end;) {
+    assert.equal((await app.band()).left, b.left, 'Aux moved while the other widget was being dragged');
+    await new Promise(r => setTimeout(r, 200));
+  }
+  const dropped = await t.driver.cmd(`neighbour ${b.left + 30} 60`);
+  await until(async () => { const n = await app.band(); return !overlaps([n.left, n.right], dropped.span); }, 'Aux to make room');
+  assert.deepEqual((await t.driver.cmd('neighbour')).span, dropped.span, 'the other widget was moved');
+  await t.driver.cmd('neighbour 20 60');
+  await until(async () => (await app.band()).left === b.left, 'Aux to go back to its place');
+});
+
+test('Aux keeps clear of another program’s widget when dragged at it, and doesn’t put itself in front of it', async () => {
+  const app = await t.start();
+  const b = await reachable(app, 'at start');
+  const other = await t.driver.cmd(`neighbour ${b.left - 200} 60`);
+  const w = width(b);
+  const moved = await app.dragPath(Array.from({ length: 80 }, (_, i) => -5 * (i + 1)));
+  for (const left of moved.path) assert.ok(!overlaps([left, left + w], other.span), `dragged to ${left}, Aux covers the other widget [${other.span}]`);
+  await reachable(app, 'after the drag');
+  await t.driver.cmd(`neighbour ${other.span[0]} 60`);
+  await app.clickBand(20); // draws the widget again
+  await until(async () => (await t.driver.cmd('tree')).visible, 'the flyout to open');
+  assert.deepEqual(await t.driver.cmd('neighbour'), { span: other.span, front: true });
+});
+
 test('dragging the widget closes the flyout instead of leaving it behind', async () => {
   const app = await t.start();
   await app.placed();

@@ -4,6 +4,15 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Fixed
+
+- Dragging the player along the taskbar: held about halfway past your apps, it no longer flickers from one side to
+  the other, a right-click no longer opens the menu, and it can't stay stuck to the pointer after you let go.
+- Another program's taskbar widget can be dragged across the player without pushing it away, and the two no longer
+  take turns putting themselves in front.
+- Clicking the player no longer takes the keyboard from the program you are using.
+- The player is much less likely to stay missing from the taskbar after Explorer restarts.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

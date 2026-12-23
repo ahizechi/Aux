@@ -702,7 +702,7 @@ fn sync_band(app: &mut App) {
         unsafe {
             SetTimer(Some(app.main), T_WATCH, 3000, None);
         }
-    } else if app.band.as_ref().is_some_and(|b| !b.visible()) {
+    } else if app.band.as_ref().is_some_and(|b| !b.visible() && !b.knows_buttons()) {
         if let Some(b) = app.band.as_mut() {
             b.relayout();
         }
@@ -779,6 +779,9 @@ fn save_band_place(app: &App) {
     }
 }
 
+/// In a mouse message's wParam: the left button is down.
+const MK_LBUTTON: usize = 1;
+
 extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -792,6 +795,11 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         match msg {
             WM_MOUSEMOVE => {
                 let p = screen();
+                // The button is up but its release never came (another program took it): without
+                // this the widget would follow the pointer until the next click.
+                if wparam.0 & MK_LBUTTON == 0 && with(|a| a.band.as_ref().is_some_and(|b| b.pressed())) == Some(true) {
+                    let _ = ReleaseCapture(); // ends the press, in WM_CAPTURECHANGED
+                }
                 with(|a| {
                     if a.band.as_mut().is_some_and(|b| b.mouse_move(x, p)) {
                         // Lifted: the flyout, open where the widget was, would be left behind.
@@ -861,10 +869,16 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             // Right-click offers only Quit. Handled here: left to DefWindowProc, it would reach
             // the taskbar's own menu.
             WM_RBUTTONUP => {
-                quit_menu();
+                // Not in the middle of a press or drag.
+                if with(|a| a.band.as_ref().is_some_and(|b| b.pressed())) == Some(false) {
+                    quit_menu();
+                }
                 LRESULT(0)
             }
             WM_RBUTTONDOWN | WM_CONTEXTMENU => LRESULT(0),
+            // Left to DefWindowProc, a click would activate the taskbar and take the keyboard from
+            // the program in use. Opening the flyout activates that by itself.
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_SETCURSOR => {
                 SetCursor(LoadCursorW(None, IDC_ARROW).ok());
                 LRESULT(1)
