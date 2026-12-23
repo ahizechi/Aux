@@ -62,11 +62,14 @@ was written), and each of them needs Premium. Or they can make their own app the
 
 - **Open the panel:** click the player on the taskbar. If you can't see it, click the small arrow next to the clock
   and look for the Aux icon.
-- **Play a playlist:** click it to open it, then click **Play** or **Shuffle play** at the top, or click a song.
+- **Play a playlist:** click it to open it, then click the play or shuffle icon at the top, or click a song.
   Spotify only lists the songs of playlists you made yourself; you can still play or shuffle any other playlist.
   The bars icon marks the playlist playing, and the back arrow takes you to your playlists.
 - **Control playback:** the buttons along the bottom are shuffle, previous, play or pause, next and repeat. Click or
   drag the progress bar to jump, and click the speaker for the volume.
+- **Add a song to your playlist:** when a playlist of yours ends, Spotify carries on with songs it picks. Click the
+  **+** beside the speaker to add the one playing to the end of that playlist. If you signed in before Aux had this
+  button, your browser asks once whether Aux may change your playlists.
 - **On the taskbar:** previous, play or pause and next work without opening the panel. With nothing playing, the
   play button starts the playlist you played last. Drag the player to move it along the taskbar.
 - **Keyboard:** your keyboard's media keys work while Aux is signed in. In the panel, **Tab** moves between
@@ -77,7 +80,7 @@ was written), and each of them needs Premium. Or they can make their own app the
   - **Startup:** start Aux with Windows.
   - **Media keys:** let Aux take the keyboard's play, pause, next and previous keys.
 
-Aux has no search: it plays the playlists in your library. Add or arrange playlists in Spotify on your phone or the
+Aux has no search: it plays the playlists in your library. Make or arrange playlists in Spotify on your phone or the
 web, and they show up in Aux.
 
 ## Updates

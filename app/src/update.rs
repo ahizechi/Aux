@@ -119,7 +119,8 @@ pub fn signed_minimum(sums: &str) -> Option<Version> {
     Version::parse(first)
 }
 
-fn base64(text: &str) -> Option<Vec<u8>> {
+/// Decodes padded base64. None for text that isn't, or is empty.
+pub fn base64(text: &str) -> Option<Vec<u8>> {
     let text = text.trim().as_bytes();
     if text.is_empty() || !text.len().is_multiple_of(4) {
         return None;

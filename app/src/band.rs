@@ -1,6 +1,6 @@
 //! The taskbar widget: what's playing (cover, song, artist, a thin progress line) with previous,
 //! play/pause and next, inside the taskbar itself. It is the app's way in: click it for the flyout
-//! (right-click does nothing). It is a child window of Explorer's taskbar (Shell_TrayWnd),
+//! (right-click offers only Quit). It is a child window of Explorer's taskbar (Shell_TrayWnd),
 //! so it moves, hides and auto-hides with it. It can be dragged along the taskbar, but never sits
 //! on anything already there: it keeps to the free gaps between the Start and app buttons, the
 //! notification area and other programs' widgets, found with UI Automation. It draws with
@@ -45,7 +45,7 @@ const PAD: f32 = 4.0;
 const BTN: f32 = 28.0;
 /// From the cover to the text, and from the text to the buttons.
 const GAP: f32 = 8.0;
-/// Pixels the pointer must travel before a press becomes a drag.
+/// How far (layout units) the pointer must travel before a press becomes a drag.
 const DRAG_SLOP: i32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -369,7 +369,7 @@ impl Band {
     }
 
     /// The free left edge nearest to `want` for a widget `w` pixels wide, keeping a small gap
-    /// from everything else in the taskbar. With no free gap wide enough it stays at want.
+    /// from everything else in the taskbar. With no free gap wide enough it stays at `want`.
     fn free_spot(&mut self, want: i32, w: i32) -> i32 {
         let gap = (6.0 * self.scale).round() as i32;
         let tray_w = self.tray_client().right;
@@ -394,6 +394,7 @@ impl Band {
             .min_by_key(|&p| (p - want).abs())
             .unwrap_or_else(|| want.clamp(0, (tray_w - w).max(0)))
     }
+
     /// Lays out, places and draws the widget.
     pub fn update(&mut self, g: &Gfx, now: &Playing, shown: &Shown, cover_px: Option<(u32, &[u8])>, style: Style) {
         if !self.in_taskbar() {
@@ -438,10 +439,14 @@ impl Band {
         self.draw(g, now, shown, cover_px, style, w_dip, h as f32 / s);
     }
 
-    /// Moves the widget during a drag (pixels from the taskbar's left edge).
+    /// Moves the widget during a drag, to the free place nearest to `left` (pixels from the
+    /// taskbar's left edge). It slides along a gap and hops over what is in the way, so it only
+    /// ever shows where it can stay and doesn't move when it is let go.
     fn move_to(&mut self, left: i32) {
-        let tray = self.tray_client();
-        let left = left.clamp(0, (tray.right - self.size.0).max(0));
+        let left = self.free_spot(left, self.size.0);
+        if self.left == Some(left) {
+            return;
+        }
         self.left = Some(left);
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, left, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -499,7 +504,7 @@ impl Band {
             }
             if let Ok(p) = Paint::new(rt, g) {
                 let cover = self.cover.as_ref().filter(|(u, _)| u == url).map(|(_, b)| b);
-                let look = Look { style, mode: self.mode, hover: self.hover, dragging: self.dragging };
+                let look = Look { style, mode: self.mode, hover: self.hover, pressed: self.press.map(|(_, _, h)| h), dragging: self.dragging };
                 paint(&p, &look, now, cover, &shown.title, &shown.sub, w, h);
             }
             if rt.EndDraw(None, None).is_err() {
@@ -516,7 +521,8 @@ impl Band {
 
     // ---- Pointer ------------------------------------------------------------------------------
 
-    /// Mouse moved (client x, screen point). Returns true if the widget needs drawing again.
+    /// Mouse moved (client x, screen point). Returns true if the widget needs drawing again: a
+    /// drag draws it once, as it lifts, and from then on only moves it.
     pub fn mouse_move(&mut self, x: i32, screen: POINT) -> bool {
         if !self.tracking {
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -526,21 +532,32 @@ impl Band {
             self.tracking = true;
         }
         if let Some((start, left0, _)) = self.press {
-            if !self.dragging && (screen.x - start.x).abs() > DRAG_SLOP {
+            let slop = (DRAG_SLOP as f32 * self.scale).round() as i32;
+            let lifted = !self.dragging && (screen.x - start.x).abs() > slop;
+            if lifted {
                 self.dragging = true;
+                self.hover = None;
             }
             if self.dragging {
                 self.move_to(left0 + screen.x - start.x);
-                return true;
             }
-            return false;
+            if lifted || self.dragging {
+                return lifted;
+            }
         }
-        let h = Some(self.hit(x));
+        let h = self.under(x, screen);
         if h != self.hover {
             self.hover = h;
             return true;
         }
         false
+    }
+
+    /// What is under the pointer; nothing when a press has taken it beside the widget.
+    fn under(&self, x: i32, screen: POINT) -> Option<Hit> {
+        let r = self.screen_rect();
+        let over = (r.left..r.right).contains(&screen.x) && (r.top..r.bottom).contains(&screen.y);
+        over.then(|| self.hit(x))
     }
 
     pub fn mouse_leave(&mut self) -> bool {
@@ -559,8 +576,9 @@ impl Band {
         }
     }
 
-    /// Button released: the click's target, or None after a drag (then the place is saved).
-    pub fn mouse_up(&mut self, x: i32) -> (Option<Hit>, bool) {
+    /// Button released (client x, screen point): the click's target, or None after a drag (then
+    /// the place is saved).
+    pub fn mouse_up(&mut self, x: i32, screen: POINT) -> (Option<Hit>, bool) {
         let press = self.press.take();
         let dragged = std::mem::replace(&mut self.dragging, false);
         unsafe {
@@ -570,21 +588,24 @@ impl Band {
             self.want = self.left;
             self.dirty = true;
         }
+        self.hover = self.under(x, screen);
         match press {
-            Some((_, _, h)) if !dragged && h == self.hit(x) => (Some(h), false),
+            Some((_, _, h)) if !dragged && self.hover == Some(h) => (Some(h), false),
             _ => (None, dragged),
         }
     }
 
-    pub fn cancel_press(&mut self) -> bool {
+    /// The press was taken away. Returns whether there was one (the widget needs drawing again)
+    /// and whether it was a drag (then the place is saved).
+    pub fn cancel_press(&mut self) -> (bool, bool) {
+        let pressed = self.press.take().is_some();
         let dragged = self.dragging;
-        self.press = None;
         self.dragging = false;
         if dragged {
             self.want = self.left;
             self.dirty = true;
         }
-        dragged
+        (pressed, dragged)
     }
 }
 
@@ -601,6 +622,7 @@ pub struct Look {
     pub style: Style,
     pub mode: Mode,
     pub hover: Option<Hit>,
+    pub pressed: Option<Hit>,
     pub dragging: bool,
 }
 
@@ -643,7 +665,8 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
         p.outline(chip, 6.0, ink, edge, 1.0);
     } else if look.hover.is_some() {
         // Under the pointer: a faint lift and an edge, like a taskbar button.
-        p.fill(chip, 6.0, ink, if light { 0.05 } else { 0.08 });
+        let held = look.pressed == Some(Hit::Open) && look.hover == Some(Hit::Open);
+        p.fill(chip, 6.0, ink, if light { 0.05 } else { 0.08 } * if held { 1.6 } else { 1.0 });
         p.outline(chip, 6.0, ink, edge, 1.0);
     } else {
         // At rest the chip is invisible but not empty: Windows sends clicks on fully transparent
@@ -656,11 +679,12 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
     let art = rect(x0 + PAD, cy - ART / 2.0, ART, ART);
     let text = look.style.text;
     let tx = art.right + GAP;
-    let hover_fill = if light { 0.06 } else { 0.10 };
+    // A button's fill, stronger while it is pressed.
+    let button_fill = if light { 0.06 } else { 0.10 } * if look.pressed == look.hover { 2.0 } else { 1.0 };
     let cb = |l: f32| rect(x0 + l, cy - BTN / 2.0, BTN, BTN);
     if look.mode == Mode::Idle {
         // Nothing to show: the note on its own (no tile) and one quiet line.
-        p.icon(Icon::Note, art.left + ART / 2.0, cy, 15.0, dim_ink);
+        p.icon(Icon::Note, art.left + ART / 2.0, cy, 16.0, dim_ink);
         if text {
             p.text_a(title, Font::Label, rect(tx, y0, x0 + cw - GAP - tx, ch), ink, dim, Align::Left, true);
         }
@@ -671,7 +695,7 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
         Some(bmp) => p.image_a(bmp, art, 4.0, if look.mode == Mode::Song && now.paused { 0.6 } else { 1.0 }),
         None => {
             p.fill(art, 4.0, ink, slot);
-            p.icon(Icon::Note, art.left + ART / 2.0, cy, 14.0, dim_ink);
+            p.icon(Icon::Note, art.left + ART / 2.0, cy, 16.0, dim_ink);
         }
     }
     if look.mode == Mode::Resume {
@@ -683,9 +707,9 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
             p.text_a(sub, Font::Tiny, rect(tx, cy + 0.5, tw, 14.0), ink, dim, Align::Left, true);
         }
         if look.hover == Some(Hit::Resume) {
-            p.fill(cb(b), 6.0, ink, hover_fill);
+            p.fill(cb(b), 6.0, ink, button_fill);
         }
-        p.icon(Icon::Play, x0 + b + BTN / 2.0, cy, 14.0, ink);
+        p.icon(Icon::Play, x0 + b + BTN / 2.0, cy, 16.0, ink);
         return;
     }
     // Song and artist, in the cover's height: the title against its top, the artist below, and
@@ -703,12 +727,12 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
             Hit::Next => cb(next),
             _ => cb(toggle),
         };
-        p.fill(r, 6.0, ink, hover_fill);
+        p.fill(r, 6.0, ink, button_fill);
     }
-    p.icon(Icon::Prev, x0 + prev + BTN / 2.0, cy, 12.0, ink);
+    p.icon(Icon::Prev, x0 + prev + BTN / 2.0, cy, 16.0, ink);
     let glyph = if now.paused { Icon::Play } else { Icon::Pause };
-    p.icon(glyph, x0 + toggle + BTN / 2.0, cy, 14.0, ink);
-    p.icon(Icon::Next, x0 + next + BTN / 2.0, cy, 12.0, ink);
+    p.icon(glyph, x0 + toggle + BTN / 2.0, cy, 16.0, ink);
+    p.icon(Icon::Next, x0 + next + BTN / 2.0, cy, 16.0, ink);
     // Progress: a 2-unit line in the accent (dim while paused).
     if text && now.dur_ms > 0.0 {
         let frac = (now.position(Instant::now()) / now.dur_ms).clamp(0.0, 1.0) as f32;

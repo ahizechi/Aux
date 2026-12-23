@@ -11,7 +11,7 @@
 // for it); the refresh token only works with the app it was issued for.
 let clientId = '';
 const REDIRECT = 'http://127.0.0.1:8989/login';
-const SCOPES = 'streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative';
+const SCOPES = 'streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private';
 const DEVICE_NAME = 'Aux';
 // Spotify's own limit on a playlist's songs; also bounds the playlists list.
 const MAX_ITEMS = 10000;
@@ -25,6 +25,10 @@ let player = null, deviceId = null, volume = 0.5, lastState = null, sdkLoaded = 
 // loudness instead, over 60 dB: 1% is -59 dB, 50% is -30 dB, 100% is full volume.
 const gain = v => v <= 0 ? 0 : Math.pow(10, 3 * (Math.min(1, v) - 1));
 let verifier = null, authState = null, autoplay = false;
+// What Spotify let this sign-in do ('' until it says), and a song waiting for the OK to add it.
+let granted = '', waitingAdd = null;
+// Goes up when the sign-in changes, so an answer to a request made for an earlier one is dropped.
+let session = 0;
 
 // ---- Auth --------------------------------------------------------------------------------------
 const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -36,40 +40,75 @@ async function authUrl() {
     code_challenge_method: 'S256', code_challenge: challenge, state: authState });
   return 'https://accounts.spotify.com/authorize?' + q;
 }
+// Asks Spotify for tokens. They count once `adopt` takes them.
 async function tokenRequest(params) {
+  const asked = session;
   const r = await fetch('https://accounts.spotify.com/api/token', { method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ client_id: clientId, ...params }) });
   const j = await r.json().catch(() => ({}));
+  if (asked !== session) throw new Error('the sign-in changed meanwhile');
   if (!r.ok || !j.access_token) {
     const e = new Error(j.error_description || j.error || ('HTTP ' + r.status));
     e.fatal = j.error === 'invalid_grant' || j.error === 'invalid_client';
     throw e;
   }
+  return j;
+}
+function adopt(j) {
   access = j.access_token;
   expires = Date.now() + (j.expires_in || 3600) * 1000;
+  if (j.scope) granted = j.scope;
   if (j.refresh_token && j.refresh_token !== refresh) { refresh = j.refresh_token; send({ t: 'refresh', token: refresh }); }
 }
 async function finishSignIn(code, state, error) {
-  if (error || !code) { status('signedOut', error === 'access_denied' ? 'Sign-in was cancelled.' : 'Sign-in failed. Try again.'); return; }
-  if (!verifier || state !== authState) { status('signedOut', 'Sign-in expired. Try again.'); return; }
-  status('connecting');
-  try { await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: verifier }); }
-  catch (e) { status('signedOut', 'Sign-in failed: ' + e.message); return; }
-  finally { verifier = null; authState = null; }
+  // Already signed in: this one was to let Aux add songs, and failing leaves the sign-in as it is.
+  const add = refresh ? waitingAdd : null;
+  waitingAdd = null;
+  const failed = msg => refresh ? send({ t: 'error', msg }) : status('signedOut', msg);
+  if (error || !code) { failed(error === 'access_denied' ? 'Sign-in was cancelled.' : 'Sign-in failed. Try again.'); return; }
+  if (!verifier || state !== authState) { failed('Sign-in expired. Try again.'); return; }
+  const asked = session, proof = verifier;
+  verifier = null; authState = null;
+  if (!add) status('connecting');
+  try {
+    const j = await tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, code_verifier: proof });
+    if (add && !await sameAccount(j.access_token)) { failed('That was a different Spotify account. The song wasn’t added.'); return; }
+    if (!add) me = null;
+    newSession();
+    adopt(j);
+  } catch (e) { if (asked === session) failed('Sign-in failed: ' + e.message); return; }
   await start();
+  if (add) await addSong(add, true);
+}
+// Whether a new access token belongs to the account Aux is signed in to.
+async function sameAccount(token) {
+  const asked = session;
+  const who = me || await apiJson('me');
+  if (asked !== session) throw new Error('the sign-in changed meanwhile');
+  me = who;
+  const r = await fetch('https://api.spotify.com/v1/me', { headers: { Authorization: 'Bearer ' + token } });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const other = await r.json();
+  if (asked !== session) throw new Error('the sign-in changed meanwhile');
+  return other.id === me.id;
 }
 let refreshing = null;
+function newSession() { session++; refreshing = null; }
 async function token() {
   if (access && Date.now() < expires - 60000) return access;
   if (!refresh) throw new Error('signed out');
-  if (!refreshing) refreshing = tokenRequest({ grant_type: 'refresh_token', refresh_token: refresh }).finally(() => { refreshing = null; });
+  if (!refreshing) {
+    const mine = refreshing = tokenRequest({ grant_type: 'refresh_token', refresh_token: refresh }).then(adopt)
+      .finally(() => { if (refreshing === mine) refreshing = null; });
+  }
   try { await refreshing; }
   catch (e) { if (e.fatal) signOut('Your Spotify sign-in expired. Sign in again.'); throw e; }
   return access;
 }
 function signOut(msg) {
-  refresh = null; access = null; me = null;
+  newSession();
+  refresh = null; access = null; me = null; granted = ''; waitingAdd = null; verifier = null; authState = null;
   send({ t: 'refresh', token: null });
   if (player) { player.disconnect(); player = null; deviceId = null; }
   lastState = null; sendState(null);
@@ -100,41 +139,49 @@ function pickImage(images, want) {
   return (sized.find(i => i.width >= want) || sized[sized.length - 1] || images[0]).url;
 }
 async function loadPlaylists() {
+  const asked = session, before = songsAdded;
   try {
-    if (!me) me = await apiJson('me');
     const items = [];
-    let next = 'me/playlists?limit=50';
+    let [who, page] = await Promise.all([me || apiJson('me'), apiJson('me/playlists?limit=50')]);
+    if (asked !== session) return;
+    me = me || who;
     // Every playlist is listed; the bound only stops a runaway paging loop.
-    while (next && items.length < MAX_ITEMS) {
-      const page = await apiJson(next);
+    while (true) {
       for (const p of page.items || []) {
         if (!p) continue;
-        const own = !!(p.owner && me && p.owner.id === me.id);
+        const own = !!p.owner && p.owner.id === me.id;
         const total = (p.tracks && p.tracks.total) ?? (p.items && p.items.total) ?? -1;
-        items.push({ id: p.id, uri: p.uri, name: p.name || 'Untitled', own, count: total, img: pickImage(p.images, 96) });
+        items.push({ id: p.id, uri: p.uri, name: p.name || 'Untitled', own, count: total, img: pickImage(p.images, 96),
+          snapshot: p.snapshot_id || '' });
       }
-      next = page.next;
+      if (!page.next || items.length >= MAX_ITEMS) break;
+      page = await apiJson(page.next);
     }
-    send({ t: 'playlists', items, plan: (me && me.product) || '' });
-  } catch (e) { log('playlists: ' + e.message); send({ t: 'playlists', items: null, msg: 'Could not load your playlists.' }); }
+    if (asked !== session) return;
+    // A song added while this loaded may be missing from it.
+    if (before !== songsAdded) return loadPlaylists();
+    send({ t: 'playlists', items, plan: me.product || '' });
+  } catch (e) { log('playlists: ' + e.message); if (asked === session) send({ t: 'playlists', items: null, msg: 'Could not load your playlists.' }); }
 }
 async function loadTracks(id) {
-  const out = [];
+  // Songs stay right when the same account signs in again (to allow adding), so `me` decides.
+  const out = [], asked = me;
+  const reply = r => { if (asked === me) send({ t: 'tracks', id, ...r }); };
   try {
     let next = null;
     // The Web API calls a playlist's songs "items" since 2026; older deployments used "tracks".
     for (const path of [`playlists/${id}/items?limit=100`, `playlists/${id}/tracks?limit=100`]) {
       const r = await api(path);
       if (r.status === 404 && path.includes('/items')) continue;
-      if (r.status === 403) { send({ t: 'tracks', id, items: [], readable: false }); return; }
+      if (r.status === 403) { reply({ items: [], readable: false }); return; }
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const page = await r.json();
       add(page); next = page.next;
       break;
     }
     while (next && out.length < MAX_ITEMS) { const page = await apiJson(next); add(page); next = page.next; }
-    send({ t: 'tracks', id, items: out, readable: true });
-  } catch (e) { log('tracks: ' + e.message); send({ t: 'tracks', id, items: [], readable: false, msg: 'Could not load the songs.' }); }
+    reply({ items: out, readable: true });
+  } catch (e) { log('tracks: ' + e.message); reply({ items: [], readable: false, msg: 'Could not load the songs.' }); }
   function add(page) {
     for (const it of page.items || []) {
       const tr = it && (it.item || it.track);
@@ -144,13 +191,36 @@ async function loadTracks(id) {
     }
   }
 }
+// Adds a song to the end of one of the user's playlists. A sign-in from before Aux could do this
+// lacks the permission: the browser asks for it once, and the song is added after that (`asked`).
+let songsAdded = 0;
+async function addSong(m, asked) {
+  const mine = session;
+  try {
+    let refused = !!granted && !granted.split(' ').includes('playlist-modify-private');
+    if (!refused) {
+      const r = await api(`playlists/${m.id}/items`, { method: 'POST', body: JSON.stringify({ uris: [m.uri] }) });
+      const j = await r.json().catch(() => ({}));
+      if (mine !== session) return;
+      if (r.ok) { songsAdded++; send({ ...m, t: 'added', ok: true, snapshot: j.snapshot_id || '' }); return; }
+      refused = r.status === 403 && /scope/i.test((j.error && j.error.message) || '');
+      if (!refused) throw new Error('HTTP ' + r.status);
+    }
+    if (asked) throw new Error('still not allowed');
+    waitingAdd = m;
+    const url = await authUrl();
+    if (mine !== session) return;
+    send({ t: 'authUrl', url, add: true });
+    send({ t: 'added', ok: false, msg: '' });
+  } catch (e) { log('add: ' + e.message); if (mine === session) send({ t: 'added', ok: false, msg: 'Couldn’t add that song. Try again.' }); }
+}
 
 // ---- Player ------------------------------------------------------------------------------------
 async function start() {
   try { await token(); } catch (e) { if (!refresh) return; status('error', 'Could not reach Spotify. Retrying…'); setTimeout(start, 15000); return; }
   status('connecting');
   loadPlaylists();
-  if (player) { status('ready'); return; }
+  if (player) { if (deviceId) status('ready'); return; }
   if (!sdkLoaded) {
     sdkLoaded = true;
     const sc = document.createElement('script');
@@ -196,7 +266,7 @@ function setSession(st) {
   navigator.mediaSession.playbackState = !st ? 'none' : st.paused ? 'paused' : 'playing';
 }
 if ('mediaSession' in navigator) {
-  const h = { play: () => cmd({ t: 'toggle' }), pause: () => cmd({ t: 'toggle' }),
+  const h = { play: () => cmd({ t: 'resume' }), pause: () => cmd({ t: 'pause' }),
     nexttrack: () => cmd({ t: 'next' }), previoustrack: () => cmd({ t: 'prev' }) };
   for (const [k, f] of Object.entries(h)) { try { navigator.mediaSession.setActionHandler(k, f); } catch (_) {} }
 }
@@ -208,6 +278,12 @@ async function playHere(body) {
   const r = await api('me/player/play?device_id=' + deviceId, { method: 'PUT', body: JSON.stringify(body) });
   if (!r.ok) failed(r.status === 404 ? 'Spotify lost the player. Try again in a moment.' : 'Couldn’t start playback (HTTP ' + r.status + ').');
   return r.ok;
+}
+// Nothing plays on Aux: brings over what Spotify last had elsewhere.
+async function resumeHere() {
+  if (!deviceId) return;
+  const r = await api('me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [deviceId], play: true }) });
+  if (!r.ok) send({ t: 'error', msg: 'Nothing to resume. Pick a playlist.' });
 }
 // A command didn't take: say so, and send the real state again, since the app may have shown
 // the change ahead of Spotify.
@@ -221,7 +297,7 @@ async function cmd(m) {
         break;
       case 'authUrl':
         // A new app's sign-in replaces the old one: a refresh token belongs to one app.
-        if (m.client !== clientId) { refresh = null; access = null; }
+        if (m.client !== clientId) { newSession(); refresh = null; access = null; }
         clientId = m.client || '';
         send({ t: 'authUrl', url: await authUrl() });
         break;
@@ -229,6 +305,7 @@ async function cmd(m) {
       case 'signOut': signOut(); break;
       case 'playlists': loadPlaylists(); break;
       case 'tracks': loadTracks(m.id); break;
+      case 'add': await addSong(m); break;
       case 'play': {
         // Shuffle is set before playing so the first song is a random one; a device that isn't
         // active yet can refuse it, so it is set again once playback has started.
@@ -242,12 +319,12 @@ async function cmd(m) {
         break;
       }
       case 'toggle':
-        if (here() && player) { player.activateElement(); await player.togglePlay(); }
-        else if (deviceId) {
-          const r = await api('me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [deviceId], play: true }) });
-          if (!r.ok) send({ t: 'error', msg: 'Nothing to resume. Pick a playlist.' });
-        }
+        if (here()) { player.activateElement(); await player.togglePlay(); } else await resumeHere();
         break;
+      case 'resume':
+        if (here()) { player.activateElement(); await player.resume(); } else await resumeHere();
+        break;
+      case 'pause': if (here()) await player.pause(); break;
       case 'next': if (here()) await player.nextTrack(); break;
       case 'prev': if (here()) await player.previousTrack(); break;
       case 'seek': if (here()) await player.seek(Math.max(0, Math.round(m.ms))); break;

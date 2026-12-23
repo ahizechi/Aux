@@ -198,6 +198,25 @@ pub fn system_u32(path: &str, name: &str) -> Option<u32> {
     }
 }
 
+/// Whether Windows shows a light taskbar.
+pub fn taskbar_light() -> bool {
+    system_u32(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme").unwrap_or(0) != 0
+}
+
+/// The theme chosen in Settings: 0 as Windows' taskbar, 1 light, 2 dark.
+pub fn theme() -> u8 {
+    get_u32("Theme", 0).min(2) as u8
+}
+
+/// Whether that choice means dark now.
+pub fn dark(theme: u8) -> bool {
+    match theme {
+        1 => false,
+        2 => true,
+        _ => !taskbar_light(),
+    }
+}
+
 fn exe_command() -> String {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
     format!("\"{exe}\"")

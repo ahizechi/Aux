@@ -24,6 +24,8 @@ use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 
+use crate::gfx::Theme;
+
 pub const ADDR: &str = "127.0.0.1:8989";
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
 const DASHBOARD: &str = "https://developer.spotify.com/dashboard";
@@ -59,6 +61,8 @@ struct Session {
     /// The authorization URL, once the player page has built it, and its state.
     url: Option<String>,
     state: Option<String>,
+    /// Asked for by someone already signed in, so Aux may add songs to their playlists.
+    adding: bool,
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -86,18 +90,16 @@ pub fn valid_client_id(id: &str) -> Option<String> {
     (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_ascii_lowercase())
 }
 
-fn random_key() -> String {
+/// A key nobody can guess, or None if Windows has no random numbers to give.
+fn random_key() -> Option<String> {
     let mut b = [0u8; 16];
-    unsafe {
-        let _ = BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok().then(|| crate::update::hex(&b))
 }
 
 /// Starts a sign-in: listens (once) and returns the setup page's address to open, or None if the
-/// port is taken. Events are posted to `hwnd` as `msg`.
+/// port is taken (or there is no key). Events are posted to `hwnd` as `msg`.
 pub fn begin(hwnd: HWND, msg: u32, client_id: &str) -> Option<String> {
-    let key = random_key();
+    let key = random_key()?;
     {
         let mut l = LISTENING.lock().unwrap();
         // Cleared under the lock, so a listener that is still running keeps going (it checks
@@ -110,8 +112,21 @@ pub fn begin(hwnd: HWND, msg: u32, client_id: &str) -> Option<String> {
             std::thread::spawn(move || serve(listener, h, msg));
         }
     }
-    *SESSION.lock().unwrap() = Some(Session { key: key.clone(), client_id: client_id.to_string(), url: None, state: None });
+    *SESSION.lock().unwrap() = Some(Session { key: key.clone(), client_id: client_id.to_string(), url: None, state: None, adding: false });
     Some(format!("http://{ADDR}/setup?k={key}"))
+}
+
+/// Asks someone already signed in to let Aux add songs: listens for Spotify's redirect from `url`,
+/// which the player page built, without the setup page. False if the port is taken.
+pub fn begin_adding(hwnd: HWND, msg: u32, client_id: &str, url: &str) -> bool {
+    if begin(hwnd, msg, client_id).is_none() {
+        return false;
+    }
+    if let Some(s) = SESSION.lock().unwrap().as_mut() {
+        s.adding = true;
+    }
+    provide_url(url);
+    true
 }
 
 /// The player page built the authorization URL: `/go` sends the browser there.
@@ -198,7 +213,7 @@ fn handle(mut s: TcpStream, h: usize, msg: u32) -> bool {
                 };
                 let Some(id) = valid_client_id(&typed) else {
                     drop(sess);
-                    let msg = "That isn\u{2019}t a Client ID. It is 32 letters and numbers, shown on your app\u{2019}s page.";
+                    let msg = "That isn\u{2019}t a Client ID. It has 32 letters and numbers.";
                     let _ = s.write_all(setup_page(&key, &typed, Some(msg)).as_bytes());
                     return false;
                 };
@@ -231,7 +246,7 @@ fn handle(mut s: TcpStream, h: usize, msg: u32) -> bool {
             false
         }
         "/login" => {
-            let expected = SESSION.lock().unwrap().as_ref().and_then(|x| x.state.clone());
+            let (expected, adding) = SESSION.lock().unwrap().as_ref().map_or((None, false), |x| (x.state.clone(), x.adding));
             let r = Redirect { code: query(q, "code"), state: query(q, "state"), error: query(q, "error") };
             // Only the redirect for this sign-in counts; anything else is turned away and the
             // listener keeps waiting.
@@ -239,7 +254,11 @@ fn handle(mut s: TcpStream, h: usize, msg: u32) -> bool {
                 let _ = s.write_all(&status(400));
                 return false;
             }
-            let reply = if r.error.is_empty() && !r.code.is_empty() {
+            let reply = if adding && r.error.is_empty() && !r.code.is_empty() {
+                note_page("Aux can add songs now", "The song is on its way to your playlist. You can close this tab.")
+            } else if adding {
+                note_page("Nothing was changed", "Press + in Aux on the taskbar to try again.")
+            } else if r.error.is_empty() && !r.code.is_empty() {
                 note_page("You\u{2019}re signed in", "Your playlists are ready in Aux on the taskbar. You can close this tab.")
             } else if r.error == "access_denied" {
                 note_page("Sign-in was cancelled", "Click Sign in in Aux on the taskbar to try again.")
@@ -307,32 +326,62 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
-/// A page in the app's look: dark, Geist (inline, since the listener serves one file per page).
-fn html(body: &str) -> String {
+/// A page in the flyout's look: its theme, text colours, corners and typeface (inline, since the
+/// listener serves one file per page).
+fn html(title: &str, body: &str) -> String {
     let font = base64(crate::gfx::GEIST);
+    let t = Theme::new(crate::store::dark(crate::store::theme()), 0);
+    let vars: String = [
+        ("bg", t.bg),
+        ("text", t.text),
+        ("muted", t.muted),
+        ("faint", t.faint),
+        ("track", t.track),
+        ("dock", t.dock),
+        ("bad", t.bad),
+        ("edge", t.edge.mix(t.text, 0.12)),
+        // The solid button under the pointer and pressed, then the outlined one.
+        ("solid-hot", t.text.mix(t.bg, 0.15)),
+        ("solid-held", t.text.mix(t.bg, 0.3)),
+        ("hot", t.bg.mix(t.text, 0.07)),
+        ("held", t.bg.mix(t.text, 0.14)),
+    ]
+    .iter()
+    .map(|(name, c)| format!("--{name}:#{:06x};", c.0))
+    .collect();
+    let scheme = if t.dark { "dark" } else { "light" };
+    let title = esc(title);
     let doc = format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
-<meta name=\"referrer\" content=\"no-referrer\"><title>Aux</title><style>\
+<meta name=\"referrer\" content=\"no-referrer\"><title>{title} \u{b7} Aux</title><style>\
 @font-face{{font-family:Geist;font-weight:100 900;src:url(data:font/woff2;base64,{font}) format('woff2')}}\
-*{{box-sizing:border-box}}\
-body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#111113;color:#fafafa;\
-font:15px/1.55 Geist,'Segoe UI Variable Text','Segoe UI',sans-serif;padding:40px 20px}}\
-main{{width:100%;max-width:520px}}h1{{font-size:22px;font-weight:600;margin:0 0 6px;letter-spacing:-.01em}}\
-p{{margin:0;color:#a1a1aa}}a{{color:#fafafa;text-underline-offset:3px}}\
+:root{{{vars}color-scheme:{scheme}}}*{{box-sizing:border-box}}\
+body{{margin:0;background:var(--bg);color:var(--text);font:14px/20px Geist,'Segoe UI Variable Text','Segoe UI',sans-serif;\
+padding:min(16vh,144px) 20px 40px}}\
+main{{max-width:440px;margin:0 auto}}h1{{font-size:20px;line-height:28px;font-weight:600;margin:0 0 4px}}\
+h2{{font-size:14px;line-height:20px;font-weight:500;margin:0}}p{{margin:0;color:var(--muted)}}\
+a{{color:inherit;text-underline-offset:3px}}\
 ol{{margin:28px 0 0;padding:0;list-style:none;counter-reset:s}}\
-ol>li{{counter-increment:s;position:relative;padding:0 0 22px 38px;color:#d4d4d8}}\
-ol>li::before{{content:counter(s);position:absolute;left:0;top:0;width:24px;height:24px;border-radius:50%;\
-background:#27272a;color:#fafafa;font-size:13px;font-weight:600;display:grid;place-items:center}}\
-b{{color:#fafafa;font-weight:500}}ul{{margin:8px 0 8px;padding-left:18px;color:#a1a1aa}}\
-code{{font:13px ui-monospace,Consolas,monospace;background:#1c1c1f;border:1px solid #2e2e33;border-radius:5px;padding:2px 6px;color:#fafafa}}\
-button.copy{{font:inherit;font-size:12px;margin-left:6px;background:none;border:1px solid #2e2e33;color:#a1a1aa;\
-border-radius:5px;padding:1px 8px;cursor:pointer}}button.copy:hover{{color:#fafafa;border-color:#52525b}}\
-form{{margin-top:10px;display:flex;gap:8px}}\
-input{{flex:1;min-width:0;font:14px ui-monospace,Consolas,monospace;background:#1c1c1f;color:#fafafa;border:1px solid #2e2e33;\
-border-radius:7px;padding:9px 11px}}input:focus,button:focus-visible,a:focus-visible{{outline:2px solid #fafafa;outline-offset:2px}}\
-button.go{{font:inherit;font-weight:500;background:#fafafa;color:#111113;border:0;border-radius:7px;padding:0 16px;cursor:pointer}}\
-button.go:hover{{background:#e4e4e7}}.err{{color:#f87171;margin-top:10px;font-size:14px}}\
-.foot{{font-size:13px;color:#71717a}}</style></head><body><main>{body}</main></body></html>"
+ol>li{{counter-increment:s;position:relative;padding:4px 0 0 38px;margin-bottom:20px}}\
+ol>li::before{{content:counter(s);position:absolute;left:0;top:0;width:28px;height:28px;border-radius:6px;\
+background:var(--track);font-size:12px;font-weight:500;display:grid;place-items:center}}\
+dl{{margin:8px 0;display:grid;grid-template-columns:auto 1fr;gap:4px 16px;align-items:center}}\
+dt{{color:var(--muted)}}dd{{margin:0;min-height:28px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}}\
+code,input{{font:13px ui-monospace,Consolas,monospace}}code{{user-select:all}}\
+button{{font:500 12px/16px Geist,'Segoe UI Variable Text','Segoe UI',sans-serif;height:28px;padding:0 12px;border-radius:6px;\
+border:1px solid var(--edge);background:none;color:var(--text);cursor:pointer}}\
+button:hover{{background:var(--hot)}}button:active{{background:var(--held)}}.copy{{min-width:64px}}\
+form{{margin-top:16px;display:flex;gap:8px}}li form{{margin-top:12px}}\
+input{{flex:1;min-width:0;height:36px;padding:0 10px;border-radius:6px;border:1px solid var(--edge);background:var(--dock);color:var(--text)}}\
+input::placeholder{{color:var(--faint);opacity:1}}\
+.go{{font-size:14px;height:36px;padding:0 16px;border:0;background:var(--text);color:var(--bg)}}\
+.go:hover{{background:var(--solid-hot)}}.go:active{{background:var(--solid-held)}}\
+:focus-visible{{outline:2px solid var(--text);outline-offset:2px}}input:focus-visible{{outline-offset:-1px}}\
+.err{{color:var(--bad);margin-top:8px}}\
+details{{margin-top:28px}}summary{{color:var(--muted);cursor:pointer;width:fit-content;border-radius:4px}}\
+summary:hover,details[open]>summary{{color:var(--text)}}details>ol{{margin-top:16px}}\
+@media(max-width:480px){{dl{{display:block}}dt{{margin-top:8px}}}}\
+</style></head><body><main><h1>{title}</h1>{body}</main></body></html>"
     );
     // form-action covers where the form's answer redirects too: /go sends the browser on to
     // Spotify's sign-in, which a bare 'self' blocks without a word.
@@ -346,38 +395,50 @@ X-Frame-Options: DENY\r\nConnection: close\r\n\r\n{doc}",
 }
 
 fn note_page(title: &str, text: &str) -> String {
-    html(&format!("<h1>{}</h1><p>{}</p>", esc(title), esc(text)))
+    html(title, &format!("<p>{}</p>", esc(text)))
 }
 
-/// The setup page: how to make the Spotify app, and the box for its Client ID.
+/// The setup page: how to make the Spotify app, and the box for its Client ID. Someone who has
+/// one already only sees the box, with the steps folded away under it.
 fn setup_page(key: &str, client_id: &str, error: Option<&str>) -> String {
-    let err = error.map(|e| format!("<p class=\"err\" role=\"alert\">{}</p>", esc(e))).unwrap_or_default();
-    let intro = if !client_id.is_empty() && error.is_none() {
-        "Aux uses the Spotify app you made before. Click Continue to sign in, or paste another app\u{2019}s Client ID."
-    } else {
-        "Aux plays through a Spotify app of your own. Making one is free and takes a couple of minutes, and you only do it once."
+    let (key, id) = (esc(key), esc(client_id));
+    let (invalid, err) = match error {
+        Some(e) => (" aria-invalid=\"true\" aria-describedby=\"err\"", format!("<p class=\"err\" id=\"err\" role=\"alert\">{}</p>", esc(e))),
+        None => ("", String::new()),
     };
-    html(&format!(
-        "<h1>Connect Aux to Spotify</h1><p>{intro}</p><ol>\
-<li><b>Open the <a href=\"{DASHBOARD}\" target=\"_blank\" rel=\"noopener\">Spotify Developer Dashboard</a></b> and log in with \
-your Spotify Premium account. Accept the developer terms if Spotify asks.</li>\
-<li><b>Click Create app</b> and fill it in:<ul>\
-<li>App name and description: anything, such as \u{201c}Aux\u{201d}.</li>\
-<li>Redirect URI: <code id=\"uri\">{REDIRECT_URI}</code><button class=\"copy\" type=\"button\" data-copy=\"uri\">Copy</button>, then click Add.</li>\
-<li>APIs used: tick <b>Web API</b> and <b>Web Playback SDK</b>.</li></ul>\
-Agree to the terms and click Save.</li>\
-<li><b>Copy the Client ID</b> from your app\u{2019}s page and paste it here:\
-<form action=\"/go\" method=\"get\" autocomplete=\"off\"><input type=\"hidden\" name=\"k\" value=\"{key}\">\
-<input name=\"id\" aria-label=\"Client ID\" placeholder=\"Client ID\" spellcheck=\"false\" required value=\"{id}\" autofocus>\
-<button class=\"go\" type=\"submit\">Continue</button></form>{err}</li></ol>\
-<p class=\"foot\">The Client ID isn\u{2019}t a password. To let someone else use Aux with your app, add their Spotify \
-email under User Management in the dashboard (Spotify allows a few people).</p>\
-<script>document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>{{\
-navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent).then(()=>{{b.textContent='Copied';\
-setTimeout(()=>b.textContent='Copy',1500)}})}})</script>",
-        key = esc(key),
-        id = esc(client_id),
-    ))
+    let form = format!(
+        "<form action=\"/go\" method=\"get\" autocomplete=\"off\"><input type=\"hidden\" name=\"k\" value=\"{key}\">\
+<input name=\"id\" aria-label=\"Client ID\" placeholder=\"Client ID\" spellcheck=\"false\" required value=\"{id}\" autofocus{invalid}>\
+<button class=\"go\" type=\"submit\">Continue</button></form>{err}"
+    );
+    let make = format!(
+        "<li><h2>Open the <a href=\"{DASHBOARD}\" target=\"_blank\" rel=\"noopener\">Spotify dashboard</a></h2>\
+<p>Log in with your Premium account.</p></li>\
+<li><h2>Click Create app and fill it in</h2><dl>\
+<dt>Name, description</dt><dd>Anything</dd>\
+<dt>Redirect URI</dt><dd><code id=\"uri\">{REDIRECT_URI}</code><button class=\"copy\" type=\"button\" aria-live=\"polite\">Copy</button></dd>\
+<dt>APIs</dt><dd>Web API and Web Playback SDK</dd></dl>\
+<p>Click Add after the URI, agree to the terms and click Save.</p></li>"
+    );
+    let body = if client_id.is_empty() || error.is_some() {
+        format!(
+            "<p>Aux plays through a Spotify app you make, free and only once.</p>\
+<ol>{make}<li><h2>Paste the app\u{2019}s Client ID</h2><p>It\u{2019}s on the app\u{2019}s page, and isn\u{2019}t a password.</p>{form}</li></ol>"
+        )
+    } else {
+        format!(
+            "<p>Using the Spotify app from last time.</p>{form}\
+<details><summary>Use another Spotify app</summary><ol>{make}<li><h2>Paste the app\u{2019}s Client ID above</h2></li></ol></details>"
+        )
+    };
+    html(
+        "Connect to Spotify",
+        &format!(
+            "{body}<script>{{const b=document.querySelector('.copy');b.onclick=()=>\
+navigator.clipboard.writeText(document.getElementById('uri').textContent).then(()=>{{b.textContent='Copied';\
+setTimeout(()=>b.textContent='Copy',1500)}})}}</script>"
+        ),
+    )
 }
 
 /// Standard base64 (with padding), for the font in the page.

@@ -193,13 +193,7 @@ fn debug_log(s: &str) {
 /// The flyout's theme from the Settings choices, and whether the taskbar is light (the widget
 /// always matches the taskbar it sits on).
 fn read_theme(flags: &panel::Flags) -> (Theme, bool) {
-    let light = store::system_u32(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme").unwrap_or(0) != 0;
-    let dark = match flags.theme {
-        1 => false,
-        2 => true,
-        _ => !light,
-    };
-    (Theme::new(dark, flags.accent), light)
+    (Theme::new(store::dark(flags.theme), flags.accent), store::taskbar_light())
 }
 
 /// Applies a change of theme or accent (from Settings or from Windows) to the flyout and widget.
@@ -302,7 +296,6 @@ fn set_tray(app: &mut App, on: bool) {
         }
     }
 }
-
 
 fn refresh_tip(app: &mut App) {
     if app.tray && tray_tip(app) != app.tip {
@@ -419,6 +412,7 @@ fn show_panel(app: &mut App) {
         app.playlists_at = Some(Instant::now());
         engine::send("{\"t\":\"playlists\"}".into());
     }
+    know_songs(app);
     sync_tick(app);
     invalidate(app.panel);
 }
@@ -433,7 +427,10 @@ fn hide_panel(app: &mut App) {
     unsafe {
         let _ = KillTimer(Some(app.panel), T_TICK);
         let _ = KillTimer(Some(app.panel), T_FADE);
-        let _ = ReleaseCapture();
+        // Only its own: the taskbar widget may hold the mouse, for the drag that closed this.
+        if GetCapture() == app.panel {
+            let _ = ReleaseCapture();
+        }
         let _ = ShowWindow(app.panel, SW_HIDE);
     }
     app.hidden_at = Instant::now();
@@ -471,6 +468,7 @@ fn sync_tick(app: &App) {
 /// What's playing changed: the flyout, the widget, the progress timers and the tray tooltip
 /// all follow it.
 fn now_changed(app: &mut App) {
+    know_songs(app);
     refresh_tip(app);
     sync_tick(app);
     sync_band(app);
@@ -485,6 +483,9 @@ fn glide(app: &mut App, dy: f32) {
         app.glide_at = Instant::now();
     }
     app.ui.glide_by(dy);
+    if !animations_on() {
+        app.ui.glide_end();
+    }
     invalidate(app.panel);
 }
 
@@ -525,6 +526,23 @@ fn load_tracks(app: &mut App, i: usize) {
     }
 }
 
+/// While the flyout is open, loads the songs of the playlist playing (once), so it can tell a song
+/// Spotify added after them. A list that failed to load is left for opening the playlist to retry.
+fn know_songs(app: &mut App) {
+    if !app.ui.now.ctx.is_empty() {
+        app.ui.home = app.ui.now.ctx.clone();
+    } else if app.ui.home.is_empty() {
+        app.ui.home = app.last.as_ref().map(|l| l.uri.clone()).unwrap_or_default();
+    }
+    if !panel_visible(app) {
+        return;
+    }
+    let Some(i) = app.ui.source() else { return };
+    if app.ui.playlist(i).is_some_and(|p| !app.ui.tracks.contains_key(&p.id)) {
+        load_tracks(app, i);
+    }
+}
+
 /// Shows a song as playing at once, before Spotify confirms it (that takes up to a second or
 /// two while the audio loads). Spotify's next state replaces this guess.
 fn show_playing(app: &mut App, ctx: &str, tr: &Track) {
@@ -537,6 +555,7 @@ fn show_playing(app: &mut App, ctx: &str, tr: &Track) {
     now.name = tr.name.clone();
     now.artists = tr.artists.clone();
     now.uri = tr.uri.clone();
+    now.from.clear();
     now.ctx = ctx.to_string();
     // The album art comes with Spotify's state; until then the note stands in.
     let was_img = std::mem::take(&mut now.img);
@@ -702,7 +721,8 @@ fn sync_band(app: &mut App) {
     set_tray(app, !placed);
     flush_images(app);
     unsafe {
-        if app.ui.now.active && !app.ui.now.paused {
+        // The progress line comes with the song's name; without it nothing on the widget moves.
+        if app.ui.now.active && !app.ui.now.paused && app.ui.flags.band_text {
             SetTimer(Some(app.main), T_BAND, 1000, None);
         } else {
             let _ = KillTimer(Some(app.main), T_BAND);
@@ -710,14 +730,30 @@ fn sync_band(app: &mut App) {
     }
 }
 
+/// Where a playlist starts.
+enum From<'a> {
+    Index(usize),
+    /// The song with this URI.
+    Song(&'a str),
+    /// A random song, with shuffle on.
+    Shuffled,
+}
+
+/// Asks the page to play a playlist.
+fn play(playlist: &str, from: From) {
+    let from = match from {
+        From::Index(i) => format!("\"offset\":{i}"),
+        From::Song(uri) => format!("\"uri\":{}", js(uri)),
+        From::Shuffled => "\"shuffle\":true".to_string(),
+    };
+    engine::send(format!("{{\"t\":\"play\",\"context\":{},{from}}}", js(playlist)));
+}
+
 /// The widget's play button while nothing plays: the last playlist again, from the song it was
 /// on. Before the player is ready it opens the flyout instead, where the state shows.
 fn resume_last(app: &mut App) {
-    match app.last.clone() {
-        Some(l) if app.ui.status == Status::Ready => {
-            let from = if l.track.is_empty() { "\"offset\":0".to_string() } else { format!("\"uri\":{}", js(&l.track)) };
-            engine::send(format!("{{\"t\":\"play\",\"context\":{},{from}}}", js(&l.uri)));
-        }
+    match &app.last {
+        Some(l) if app.ui.status == Status::Ready => play(&l.uri, if l.track.is_empty() { From::Index(0) } else { From::Song(&l.track) }),
         _ => show_panel(app),
     }
 }
@@ -746,16 +782,22 @@ fn save_band_place(app: &App) {
 extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         let x = (lparam.0 & 0xFFFF) as i16 as i32;
-        let cursor = || {
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
+        // The pointer on screen when this message was made (GetCursorPos would say where it is
+        // by now). A drag follows it in screen terms, as the widget moves under it.
+        let screen = || {
+            let mut p = POINT { x, y: (lparam.0 >> 16 & 0xFFFF) as i16 as i32 };
+            let _ = ClientToScreen(hwnd, &mut p);
             p
         };
         match msg {
             WM_MOUSEMOVE => {
-                let p = cursor();
+                let p = screen();
                 with(|a| {
                     if a.band.as_mut().is_some_and(|b| b.mouse_move(x, p)) {
+                        // Lifted: the flyout, open where the widget was, would be left behind.
+                        if panel_visible(a) && a.band.as_ref().is_some_and(|b| b.dragging) {
+                            hide_panel(a);
+                        }
                         sync_band(a);
                     }
                 });
@@ -770,17 +812,19 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                let p = cursor();
+                let p = screen();
                 with(|a| {
                     if let Some(b) = a.band.as_mut() {
                         b.mouse_down(x, p);
+                        sync_band(a);
                     }
                 });
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                let p = screen();
                 with(|a| {
-                    let Some((hit, dragged)) = a.band.as_mut().map(|b| b.mouse_up(x)) else { return };
+                    let Some((hit, dragged)) = a.band.as_mut().map(|b| b.mouse_up(x, p)) else { return };
                     if dragged {
                         save_band_place(a);
                     }
@@ -804,8 +848,11 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 // Capture was taken away mid-press: forget the press (a drag keeps where it got to),
                 // or the next pointer move over the widget would start dragging it.
                 with(|a| {
-                    if a.band.as_mut().is_some_and(|b| b.cancel_press()) {
+                    let Some((pressed, dragged)) = a.band.as_mut().map(|b| b.cancel_press()) else { return };
+                    if dragged {
                         save_band_place(a);
+                    }
+                    if pressed {
                         sync_band(a);
                     }
                 });
@@ -819,8 +866,7 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             WM_RBUTTONDOWN | WM_CONTEXTMENU => LRESULT(0),
             WM_SETCURSOR => {
-                let dragging = with(|a| a.band.as_ref().is_some_and(|b| b.dragging)).unwrap_or(false);
-                SetCursor(LoadCursorW(None, if dragging { IDC_SIZEWE } else { IDC_ARROW }).ok());
+                SetCursor(LoadCursorW(None, IDC_ARROW).ok());
                 LRESULT(1)
             }
             WM_PAINT => {
@@ -840,37 +886,14 @@ fn flush_images(app: &mut App) {
 
 // ---- Messages from the player page ------------------------------------------------------------
 
-fn b64(s: &str) -> Option<Vec<u8>> {
-    let val = |c: u8| -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
-    let bytes: Vec<u8> = s.bytes().filter(|&c| c != b'=').collect();
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let mut n = 0u32;
-        for (i, &c) in chunk.iter().enumerate() {
-            n |= val(c)? << (18 - 6 * i);
-        }
-        let k = chunk.len();
-        if k < 2 {
-            return None;
-        }
-        out.push((n >> 16) as u8);
-        if k > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if k > 3 {
-            out.push(n as u8);
-        }
+/// A song as the page sends it.
+fn track(v: &Value) -> Track {
+    Track {
+        name: text(v, "name"),
+        artists: text(v, "artists"),
+        uri: text(v, "uri"),
+        ms: v.get("ms").and_then(Value::f64).unwrap_or(0.0) as u64,
     }
-    Some(out)
 }
 
 fn text(v: &Value, k: &str) -> String {
@@ -909,6 +932,7 @@ fn on_engine(app: &mut App, raw: &str) {
                     app.ui.playlists = None;
                     app.ui.tracks.clear();
                     app.ui.now = panel::Playing::default();
+                    app.ui.adding = false;
                     app.playlists_at = None;
                 }
                 "connecting" => {
@@ -947,9 +971,40 @@ fn on_engine(app: &mut App, raw: &str) {
         "authUrl" => {
             // The setup page is waiting to send the browser on to Spotify.
             let url = text(&v, "url");
-            if url.starts_with("https://accounts.spotify.com/authorize?") {
-                auth::provide_url(&url);
+            if !url.starts_with("https://accounts.spotify.com/authorize?") {
+                return;
             }
+            if v.get("add").and_then(Value::bool) != Some(true) {
+                auth::provide_url(&url);
+            } else if auth::begin_adding(app.main, WM_AUTH, &store::client_id(), &url) {
+                toast(app, "Allow adding songs in your browser");
+                open_in_browser(&url);
+            } else {
+                toast(app, format!("Another program is using {}.", auth::ADDR));
+            }
+        }
+        "added" => {
+            app.ui.adding = false;
+            if v.get("ok").and_then(Value::bool) == Some(true) {
+                let id = text(&v, "id");
+                // The playlists may have loaded again with the song in them before this came.
+                let snapshot = text(&v, "snapshot");
+                let counted = app.ui.playlists.iter().flatten().any(|p| p.id == id && !snapshot.is_empty() && p.snapshot == snapshot);
+                if let Some(t) = app.ui.tracks.get_mut(&id).filter(|t| !counted && t.readable && !t.loading) {
+                    t.items.push(track(&v));
+                }
+                if let Some(p) = app.ui.playlists.as_mut().and_then(|l| l.iter_mut().find(|p| p.id == id)) {
+                    if !counted && p.count >= 0 {
+                        p.count += 1;
+                    }
+                    p.snapshot = snapshot;
+                    let msg = format!("Added to {}", p.name);
+                    toast(app, msg);
+                }
+            } else if let Some(msg) = v.get("msg").and_then(Value::str).filter(|m| !m.is_empty()) {
+                toast(app, msg);
+            }
+            invalidate(app.panel);
         }
         "playlists" => {
             match v.get("items") {
@@ -960,7 +1015,7 @@ fn on_engine(app: &mut App, raw: &str) {
                         View::Playlist(i) => app.ui.playlist(i).map(|p| p.id.clone()),
                         _ => None,
                     };
-                    app.ui.playlists = Some(
+                    let before = app.ui.playlists.replace(
                         items
                             .iter()
                             .map(|p| Playlist {
@@ -970,9 +1025,16 @@ fn on_engine(app: &mut App, raw: &str) {
                                 own: p.get("own").and_then(Value::bool).unwrap_or(false),
                                 count: p.get("count").and_then(Value::f64).map(|n| n as i64).unwrap_or(-1),
                                 img: text(p, "img"),
+                                snapshot: text(p, "snapshot"),
                             })
                             .collect(),
                     );
+                    // Songs changed elsewhere (on a phone, say) are loaded again when next needed.
+                    for p in app.ui.playlists.iter().flatten() {
+                        if before.iter().flatten().any(|b| b.id == p.id && b.snapshot != p.snapshot) {
+                            app.ui.tracks.remove(&p.id);
+                        }
+                    }
                     app.ui.playlists_msg = None;
                     // The last playlist takes its current name and cover, and is forgotten once it
                     // is no longer in the library.
@@ -996,7 +1058,11 @@ fn on_engine(app: &mut App, raw: &str) {
                         app.ui.view = at.map_or(View::Main, View::Playlist);
                         app.ui.hover = None;
                         app.ui.pressed = None;
+                        if let Some(i) = at {
+                            load_tracks(app, i);
+                        }
                     }
+                    know_songs(app);
                 }
                 _ => {
                     if app.ui.playlists.is_none() {
@@ -1014,12 +1080,7 @@ fn on_engine(app: &mut App, raw: &str) {
                 .map(|a| a.array())
                 .unwrap_or(&[])
                 .iter()
-                .map(|t| Track {
-                    name: text(t, "name"),
-                    artists: text(t, "artists"),
-                    uri: text(t, "uri"),
-                    ms: t.get("ms").and_then(Value::f64).unwrap_or(0.0) as u64,
-                })
+                .map(track)
                 .collect();
             let msg = v.get("msg").and_then(Value::str).map(str::to_string);
             let readable = v.get("readable").and_then(Value::bool).unwrap_or(false);
@@ -1051,6 +1112,7 @@ fn on_engine(app: &mut App, raw: &str) {
                 n.name = text(&v, "name");
                 n.artists = text(&v, "artists");
                 n.uri = text(&v, "uri");
+                n.from = text(&v, "from");
                 n.img = text(&v, "img");
             } else {
                 n.paused = true;
@@ -1081,7 +1143,7 @@ fn on_engine(app: &mut App, raw: &str) {
         "image" => {
             let key = text(&v, "key");
             let size = v.get("size").and_then(Value::u64).unwrap_or(0) as u32;
-            let px = v.get("px").and_then(Value::str).and_then(b64).unwrap_or_default();
+            let px = v.get("px").and_then(Value::str).and_then(update::base64).unwrap_or_default();
             if let Some(img) = app.ui.images.get_mut(&key) {
                 if size > 0 && px.len() == (size * size * 4) as usize {
                     img.size = size;
@@ -1144,6 +1206,7 @@ fn stop_engine(app: &mut App) {
         app.ui.status = Status::Starting;
     }
     app.ui.now = panel::Playing::default();
+    app.ui.adding = false;
     app.ui.forget_pending();
     app.ahead = Ahead::default();
     app.skip_to = None;
@@ -1157,6 +1220,17 @@ fn sync_keys(app: &App) {
 
 // ---- Actions ----------------------------------------------------------------------------------
 
+/// Opens a sign-in page. Debug builds log its address, and AUX_NO_BROWSER leaves opening it to a
+/// test.
+fn open_in_browser(url: &str) {
+    if cfg!(debug_assertions) {
+        eprintln!("[aux] setup page {url}");
+    }
+    if !(cfg!(debug_assertions) && std::env::var_os("AUX_NO_BROWSER").is_some()) {
+        auth::open_browser(url);
+    }
+}
+
 fn act(app: &mut App, a: Act) {
     let n = &app.ui.now;
     match a {
@@ -1165,13 +1239,7 @@ fn act(app: &mut App, a: Act) {
             // (filled in with the one saved) and then goes on to Spotify's sign-in.
             match auth::begin(app.main, WM_AUTH, &store::client_id()) {
                 Some(url) => {
-                    // Debug builds: log the page, and AUX_NO_BROWSER leaves opening it to a test.
-                    if cfg!(debug_assertions) {
-                        eprintln!("[aux] setup page {url}");
-                    }
-                    if !(cfg!(debug_assertions) && std::env::var_os("AUX_NO_BROWSER").is_some()) {
-                        auth::open_browser(&url);
-                    }
+                    open_in_browser(&url);
                     app.ui.status = Status::Waiting;
                     app.ui.status_msg.clear();
                 }
@@ -1223,6 +1291,15 @@ fn act(app: &mut App, a: Act) {
             engine::send(format!("{{\"t\":\"repeat\",\"mode\":{mode}}}"));
         }
         Act::VolumeMenu => app.ui.vol_open = !app.ui.vol_open,
+        Act::AddSong if !app.ui.adding => {
+            if let Some(pl) = app.ui.add_to() {
+                engine::send(format!(
+                    "{{\"t\":\"add\",\"id\":{},\"uri\":{},\"name\":{},\"artists\":{},\"ms\":{}}}",
+                    js(&pl.id), js(&n.uri), js(&n.name), js(&n.artists), n.dur_ms.round()
+                ));
+                app.ui.adding = true;
+            }
+        }
         Act::Mute => {
             let v = match app.ui.muted_from.take() {
                 Some(before) if app.ui.volume <= 0.001 => before.max(0.05),
@@ -1250,14 +1327,14 @@ fn act(app: &mut App, a: Act) {
             // From the first song.
             if let View::Playlist(i) = app.ui.view {
                 if let Some(pl) = app.ui.playlist(i) {
-                    engine::send(format!("{{\"t\":\"play\",\"context\":{},\"offset\":0}}", js(&pl.uri)));
+                    play(&pl.uri, From::Index(0));
                 }
             }
         }
         Act::ShuffleAll => {
             if let View::Playlist(i) = app.ui.view {
                 if let Some(pl) = app.ui.playlist(i) {
-                    engine::send(format!("{{\"t\":\"play\",\"context\":{},\"shuffle\":true}}", js(&pl.uri)));
+                    play(&pl.uri, From::Shuffled);
                 }
             }
         }
@@ -1316,7 +1393,7 @@ fn act(app: &mut App, a: Act) {
         Act::Track(j) => {
             if let View::Playlist(i) = app.ui.view {
                 if let Some(pl) = app.ui.playlist(i).cloned() {
-                    engine::send(format!("{{\"t\":\"play\",\"context\":{},\"offset\":{j}}}", js(&pl.uri)));
+                    play(&pl.uri, From::Index(j));
                     if let Some(tr) = app.ui.tracks.get(&pl.id).and_then(|t| t.items.get(j)).cloned() {
                         show_playing(app, &pl.uri, &tr);
                     }
@@ -1518,7 +1595,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             // it (and it could not close by itself). The taskbar widget shows the
                             // progress.
                             with(|a| {
-                                if r.error.is_empty() {
+                                // (Already signed in, letting Aux add songs: nothing connects again.)
+                                if r.error.is_empty() && a.ui.status != Status::Ready {
                                     a.ui.status = Status::Connecting;
                                 }
                                 invalidate(a.panel);
@@ -1550,6 +1628,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             WM_MEDIAKEY => {
                 with(|a| match VIRTUAL_KEY(wparam.0 as u16) {
+                    // With nothing playing it plays the last playlist again, like the widget.
+                    VK_MEDIA_PLAY_PAUSE if !a.ui.now.active && a.last.is_some() && a.ui.status == Status::Ready => resume_last(a),
                     VK_MEDIA_PLAY_PAUSE => act(a, Act::Toggle),
                     VK_MEDIA_NEXT_TRACK => act(a, Act::Next),
                     VK_MEDIA_PREV_TRACK => act(a, Act::Prev),
@@ -1565,7 +1645,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     with(|a| {
                         if let Some((ctx, uri)) = a.skip_to.take() {
                             a.ahead.touch();
-                            engine::send(format!("{{\"t\":\"play\",\"context\":{},\"uri\":{}}}", js(&ctx), js(&uri)));
+                            play(&ctx, From::Song(&uri));
                         }
                     });
                 } else if wparam.0 == T_RESTART {
@@ -1700,6 +1780,10 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         invalidate(hwnd);
                         return;
                     }
+                    if wparam.0 & 1 == 0 {
+                        // Let go outside the flyout, which isn't told of that.
+                        a.ui.pressed = None;
+                    }
                     let h = a.ui.hit(x, y);
                     if h != a.ui.hover {
                         a.ui.hover = h;
@@ -1767,11 +1851,12 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         finish_drag(a);
                         return;
                     }
-                    let h = a.ui.hit(x, y);
-                    if let Some(hit) = h.filter(|&x| a.ui.pressed.take() == Some(x)) {
+                    let pressed = a.ui.pressed.take();
+                    if let Some(hit) = a.ui.hit(x, y).filter(|&h| pressed == Some(h)) {
                         act(a, hit);
                         a.ui.hover = a.ui.hit(x, y);
                     }
+                    invalidate(hwnd);
                 });
                 LRESULT(0)
             }
@@ -1956,9 +2041,6 @@ fn main() {
                 preview::run(args.get(i + 1));
                 return;
             }
-            // The updater's whole path (latest version, download, signature and hash checks, swap
-            // into AUX_INSTALL_DIR) against AUX_UPDATE_FEED, without the app: what a click on the
-            // version does.
             // The browser setup page and the sign-in listener, with this mode standing in for the
             // player and Spotify: the Client ID it is given "signs in" straight back to /login.
             if args.iter().any(|a| a == "--setup-test") {
@@ -1987,6 +2069,9 @@ fn main() {
                 }
                 return;
             }
+            // The updater's whole path (latest version, download, signature and hash checks, swap
+            // into AUX_INSTALL_DIR) against AUX_UPDATE_FEED, without the app: what a click on the
+            // version does.
             if args.iter().any(|a| a == "--update-test") {
                 let result = (|| {
                     let exe = install::exe().ok_or("AUX_INSTALL_DIR isn't set")?;
@@ -2050,7 +2135,7 @@ fn main() {
         let flags = panel::Flags {
             startup: store::starts_with_windows(),
             keys: store::get_u32("MediaKeys", 1) != 0,
-            theme: store::get_u32("Theme", 0).min(2) as u8,
+            theme: store::theme(),
             accent: store::get_u32("Accent", 0) as usize % gfx::ACCENTS.len(),
             band_text: store::get_u32("BandText", 1) != 0,
         };

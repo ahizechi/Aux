@@ -19,7 +19,11 @@ use crate::band;
 use crate::gfx::{self, Gfx, Paint, Rgb, Theme};
 use crate::panel::{Flags, Img, Playing, Playlist, Status, Track, Tracks, Ui, View, Act};
 
-const SCALE: f32 = 1.5;
+/// The previews' display scaling: 150%, or AUX_PREVIEW_SCALE (1 shows what a 100% screen does).
+fn scale() -> f32 {
+    static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("AUX_PREVIEW_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5))
+}
 
 /// Invented sample playlists: name, song count, and two colours for a made-up cover.
 const LISTS: [(&str, i64, u32, u32); 11] = [
@@ -67,7 +71,7 @@ fn cover(c1: u32, c2: u32) -> Img {
 fn sample_ui() -> Ui {
     let mut ui = Ui::new(0.6, Flags { startup: true, keys: true, theme: 0, accent: 0, band_text: true }, true);
     ui.status = Status::Ready;
-    ui.scale = SCALE;
+    ui.scale = scale();
     ui.viewport = crate::panel::HEIGHT;
     let lists = LISTS
         .iter()
@@ -75,7 +79,7 @@ fn sample_ui() -> Ui {
         .map(|(i, &(name, count, c1, c2))| {
             let img = format!("sample:list{i}");
             ui.images.insert(img.clone(), cover(c1, c2));
-            Playlist { id: format!("p{i}"), uri: format!("spotify:playlist:p{i}"), name: name.into(), own: true, count, img }
+            Playlist { id: format!("p{i}"), uri: format!("spotify:playlist:p{i}"), name: name.into(), own: true, count, img, snapshot: String::new() }
         })
         .collect();
     ui.playlists = Some(lists);
@@ -105,6 +109,7 @@ fn playing(paused: bool) -> Playing {
         name: "Neon Hours".into(),
         artists: "Kaito Ren".into(),
         uri: "spotify:track:t2".into(),
+        from: String::new(),
         img: "sample:list0".into(),
     }
 }
@@ -113,13 +118,13 @@ fn playing(paused: bool) -> Playing {
 fn save(g: &Gfx, w: f32, h: f32, path: &Path, draw: impl FnOnce(&Paint)) -> Result<()> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let (pw, ph) = ((w * SCALE).round() as u32, (h * SCALE).round() as u32);
+        let (pw, ph) = ((w * scale()).round() as u32, (h * scale()).round() as u32);
         let bmp = wic.CreateBitmap(pw, ph, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0 * SCALE,
-            dpiY: 96.0 * SCALE,
+            dpiX: 96.0 * scale(),
+            dpiY: 96.0 * scale(),
             ..Default::default()
         };
         let rt = g.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
@@ -163,12 +168,13 @@ fn flyout(g: &Gfx, dir: &Path, name: &str, dark: bool, setup: impl FnOnce(&mut U
 
 /// One widget state: what's playing, the last playlist, signed out, the button under the pointer,
 /// dragged, and the song's name shown.
-type WidgetState<'a> = (Playing, Option<&'a crate::store::LastPlayed>, bool, Option<band::Hit>, bool, bool);
+/// What plays, the last playlist, signed out, under the pointer, pressed, dragging, with text.
+type WidgetState<'a> = (Playing, Option<&'a crate::store::LastPlayed>, bool, Option<band::Hit>, bool, bool, bool);
 
 /// The widget in each state, side by side on a strip of taskbar.
 fn widgets(g: &Gfx, dir: &Path, light: bool) -> Result<()> {
     let cell = band::width(band::Mode::Song, true) + 16.0;
-    const N: usize = 10;
+    const N: usize = 12;
     let h = 48.0;
     let bar = if light { Rgb(0xF3F3F3) } else { Rgb(0x202020) };
     let path = dir.join(format!("widget-{}.png", if light { "light" } else { "dark" }));
@@ -183,21 +189,23 @@ fn widgets(g: &Gfx, dir: &Path, light: bool) -> Result<()> {
         p.fill(gfx::rect(0.0, 0.0, cell * N as f32, h), 0.0, bar, 1.0);
         let bmp = gfx::bitmap(p.rt, img.size, &img.px);
         let states: [WidgetState; N] = [
-            (playing(false), None, false, None, false, true),
-            (Playing { name: "Somebody Else Entirely".into(), artists: "The Long Name Orchestra".into(), ..playing(true) }, None, false, None, false, true),
-            (playing(false), None, false, Some(band::Hit::Toggle), false, true),
-            (playing(false), None, false, None, true, true),
-            (Playing::default(), Some(&last), false, None, false, true),
-            (Playing::default(), Some(&last), false, Some(band::Hit::Resume), false, true),
-            (Playing::default(), None, false, None, false, true),
-            (Playing::default(), Some(&last), true, None, false, true),
-            (playing(false), None, false, None, false, false),
-            (Playing::default(), Some(&last), false, None, false, false),
+            (playing(false), None, false, None, false, false, true),
+            (Playing { name: "Somebody Else Entirely".into(), artists: "The Long Name Orchestra".into(), ..playing(true) }, None, false, None, false, false, true),
+            (playing(false), None, false, Some(band::Hit::Toggle), false, false, true),
+            (playing(false), None, false, Some(band::Hit::Toggle), true, false, true),
+            (playing(false), None, false, Some(band::Hit::Open), true, false, true),
+            (playing(false), None, false, None, false, true, true),
+            (Playing::default(), Some(&last), false, None, false, false, true),
+            (Playing::default(), Some(&last), false, Some(band::Hit::Resume), false, false, true),
+            (Playing::default(), None, false, None, false, false, true),
+            (Playing::default(), Some(&last), true, None, false, false, true),
+            (playing(false), None, false, None, false, false, false),
+            (Playing::default(), Some(&last), false, None, false, false, false),
         ];
-        for (i, (now, last, signed_out, hover, dragging, text)) in states.iter().enumerate() {
+        for (i, (now, last, signed_out, hover, pressed, dragging, text)) in states.iter().enumerate() {
             let style = band::Style { light, accent: gfx::ACCENTS[0].0, text: *text };
             let shown = band::shown(now, *last, *signed_out);
-            let look = band::Look { style, mode: shown.mode, hover: *hover, dragging: *dragging };
+            let look = band::Look { style, mode: shown.mode, hover: *hover, pressed: hover.filter(|_| *pressed), dragging: *dragging };
             let w = band::width(shown.mode, *text);
             unsafe { p.rt.SetTransform(&Matrix3x2::translation(8.0 + i as f32 * cell, 0.0)) };
             band::paint(p, &look, now, bmp.as_ref(), &shown.title, &shown.sub, w, h);
@@ -211,13 +219,13 @@ fn widgets(g: &Gfx, dir: &Path, light: bool) -> Result<()> {
 fn bench(g: &Gfx) -> Result<()> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let (pw, ph) = ((crate::panel::WIDTH * SCALE) as u32, (crate::panel::HEIGHT * SCALE) as u32);
+        let (pw, ph) = ((crate::panel::WIDTH * scale()) as u32, (crate::panel::HEIGHT * scale()) as u32);
         let bmp = wic.CreateBitmap(pw, ph, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0 * SCALE,
-            dpiY: 96.0 * SCALE,
+            dpiX: 96.0 * scale(),
+            dpiY: 96.0 * scale(),
             ..Default::default()
         };
         let rt = g.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
@@ -269,10 +277,16 @@ pub fn run(dir: Option<&String>) {
     let mut results = Vec::new();
     for dark in [true, false] {
         results.push(flyout(&g, &dir, "playing", dark, |ui| ui.now = playing(false)));
+        // A song Spotify went on to after the playlist, which can be added to it.
+        results.push(flyout(&g, &dir, "add", dark, |ui| {
+            ui.now = Playing { name: "Somebody Else Entirely".into(), artists: "The Long Name Orchestra".into(), uri: "spotify:track:x".into(), ..playing(false) };
+            ui.keyboard = !dark;
+            ui.focus = Some(Act::AddSong);
+        }));
         results.push(flyout(&g, &dir, "songs", dark, |ui| {
             ui.now = playing(false);
             ui.view = View::Playlist(0);
-            ui.hover = Some(Act::Track(4));
+            ui.hover = Some(if dark { Act::Track(4) } else { Act::PlayAll });
         }));
         results.push(flyout(&g, &dir, "settings", dark, |ui| {
             ui.view = View::Settings;
@@ -286,6 +300,32 @@ pub fn run(dir: Option<&String>) {
         results.push(widgets(&g, &dir, !dark));
     }
     results.push(flyout(&g, &dir, "nothing", true, |_| {}));
+    // Names as awkward as a library's can be, and lists with nothing to show.
+    let hard = |ui: &mut Ui| {
+        let names = ["Donaudampfschifffahrtsgesellschaftskapitänsmütze", "🎧 Été à Málaga 🌊", "שירים לנסיעה ארוכה בלילה", "أغاني المساء", "夜のドライブ 2026"];
+        for (p, n) in ui.playlists.iter_mut().flatten().zip(names) {
+            p.name = n.into();
+            p.count = 10_000;
+        }
+        for (t, n) in ui.tracks.values_mut().flat_map(|t| t.items.iter_mut()).zip(names) {
+            t.name = n.into();
+            t.artists = names.join(", ");
+            t.ms = 36_754_000;
+        }
+        ui.now = Playing { name: names[0].into(), artists: names.join(", "), uri: "spotify:track:x".into(), dur_ms: 36_754_000.0, ..playing(false) };
+    };
+    results.push(flyout(&g, &dir, "hard", true, hard));
+    results.push(flyout(&g, &dir, "hard-songs", false, |ui| {
+        hard(ui);
+        ui.view = View::Playlist(0);
+    }));
+    results.push(flyout(&g, &dir, "empty", true, |ui| ui.playlists = Some(Vec::new())));
+    results.push(flyout(&g, &dir, "unreadable", false, |ui| {
+        ui.view = View::Playlist(1);
+        let songs = crate::panel::Tracks { items: Vec::new(), readable: false, loading: false, msg: None };
+        let id = ui.playlists.as_ref().map(|l| l[1].id.clone()).unwrap_or_default();
+        ui.tracks.insert(id, songs);
+    }));
     results.push(flyout(&g, &dir, "accent-teal", false, |ui| {
         ui.flags.accent = 2;
         ui.now = playing(false);
@@ -296,6 +336,16 @@ pub fn run(dir: Option<&String>) {
         ui.now.repeat = 2;
         ui.hover = Some(Act::Playlist(2));
         ui.toast = Some("Spotify couldn\u{2019}t skip to the next song.".into());
+    }));
+    results.push(flyout(&g, &dir, "pressed", true, |ui| {
+        ui.now = playing(false);
+        ui.hover = Some(Act::Toggle);
+        ui.pressed = ui.hover;
+    }));
+    results.push(flyout(&g, &dir, "pressed-row", false, |ui| {
+        ui.now = playing(false);
+        ui.hover = Some(Act::Playlist(2));
+        ui.pressed = ui.hover;
     }));
     results.push(flyout(&g, &dir, "volume", false, |ui| {
         ui.now = playing(false);

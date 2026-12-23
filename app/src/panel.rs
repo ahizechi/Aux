@@ -18,7 +18,7 @@ const HEADER: f32 = 48.0;
 const INSET: f32 = 6.0;
 const ROW: f32 = 40.0;
 const SONG_ROW: f32 = 44.0;
-/// The docked player's cover: half again the list's 24-unit covers.
+/// The docked player's cover.
 const COVER: f32 = 36.0;
 /// The play button's diameter, and the other controls' square.
 const PLAY: f32 = 30.0;
@@ -26,7 +26,7 @@ const CTRL: f32 = 28.0;
 /// The docked player, top to bottom: a hairline, padding, the song row (the cover's height), the
 /// gap to the seek bar, the bar to its times, the times, the gap to the controls, the controls
 /// and padding.
-const DOCK: f32 = 1.0 + 12.0 + COVER + 14.0 + 6.0 + 13.0 + 3.0 + PLAY + 11.0;
+const DOCK: f32 = 1.0 + 12.0 + COVER + 14.0 + 6.0 + 13.0 + 4.0 + PLAY + 10.0;
 /// The volume pop-up above the player's speaker button.
 const POP_W: f32 = 184.0;
 const POP_H: f32 = 40.0;
@@ -39,6 +39,16 @@ pub const HEIGHT: f32 = HEADER + 1.0 + INSET + ROW * 5.5 + DOCK;
 const EDGE: f32 = 14.0;
 /// The right margin, where row controls, counts, header buttons and the footer end.
 const ROW_END: f32 = WIDTH - EDGE;
+/// The column every row starts with: a playlist's cover, a song's number, the back arrow. The text
+/// after it starts at the same place on every screen.
+const SLOT: f32 = 28.0;
+const TEXT_X: f32 = EDGE + SLOT + 10.0;
+/// Icons in controls.
+const ICON: f32 = 16.0;
+/// Corners: covers, tick boxes and swatches; buttons and rows; and what floats above the rest.
+const R_SMALL: f32 = 4.0;
+const R_CTRL: f32 = 6.0;
+const R_POP: f32 = 8.0;
 /// The scroll step for the wheel and the arrow keys.
 pub const STEP: f32 = ROW;
 
@@ -58,6 +68,8 @@ pub enum Act {
     Mute,
     /// Open or close the volume pop-up.
     VolumeMenu,
+    /// Add the song playing to the playlist it followed.
+    AddSong,
     /// Open a playlist's songs.
     Playlist(usize),
     Back,
@@ -123,6 +135,7 @@ impl Act {
             Act::SignOut => 20,
             Act::CheckUpdates => 21,
             Act::Quit => 22,
+            Act::AddSong => 23,
         }
     }
 }
@@ -182,6 +195,8 @@ pub struct Playlist {
     /// -1 when Spotify didn't say.
     pub count: i64,
     pub img: String,
+    /// Spotify's mark for this version of the playlist: another one means its songs changed.
+    pub snapshot: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -214,6 +229,8 @@ pub struct Playing {
     pub name: String,
     pub artists: String,
     pub uri: String,
+    /// The playlist's copy of the song when Spotify plays a regional stand-in for it.
+    pub from: String,
     pub img: String,
 }
 
@@ -231,6 +248,7 @@ impl Default for Playing {
             name: String::new(),
             artists: String::new(),
             uri: String::new(),
+            from: String::new(),
             img: String::new(),
         }
     }
@@ -286,6 +304,10 @@ pub struct Ui {
     pub plan: String,
     pub tracks: HashMap<String, Tracks>,
     pub now: Playing,
+    /// The last playlist played (its URI), which songs Spotify adds after it can go into.
+    pub home: String,
+    /// A song is on its way into a playlist.
+    pub adding: bool,
     pub volume: f32,
     pub muted_from: Option<f32>,
     /// The volume pop-up is open.
@@ -336,6 +358,8 @@ impl Ui {
             plan: String::new(),
             tracks: HashMap::new(),
             now: Playing::default(),
+            home: String::new(),
+            adding: false,
             volume,
             muted_from: None,
             vol_open: false,
@@ -506,6 +530,7 @@ impl Ui {
             Act::Volume => (s("Volume"), Slider, Some(percent)),
             Act::Mute => (s("Mute"), Toggle(self.muted_from.is_some()), None),
             Act::VolumeMenu => (s("Volume"), Menu(self.vol_open), Some(percent)),
+            Act::AddSong => (format!("Add to {}", self.add_to().map_or("playlist", |p| &p.name)), Button, None),
             Act::Playlist(i) => {
                 let Some(pl) = self.playlist(i) else { return (s("Playlist"), Button, None) };
                 let mut name = pl.name.clone();
@@ -633,6 +658,13 @@ impl Ui {
         self.goal.is_some_and(|(v, _)| v == self.view)
     }
 
+    /// Puts the list where it was gliding to, for when Windows' animations are off.
+    pub fn glide_end(&mut self) {
+        if let Some((_, g)) = self.goal.take_if(|(v, _)| *v == self.view) {
+            self.scroll = g;
+        }
+    }
+
     /// Moves the list one frame (`dt` seconds) toward where it is gliding. Returns true while it
     /// is still moving.
     pub fn glide_step(&mut self, dt: f32) -> bool {
@@ -666,6 +698,24 @@ impl Ui {
 
     pub fn playlist(&self, i: usize) -> Option<&Playlist> {
         self.playlists.as_ref().and_then(|p| p.get(i))
+    }
+
+    /// The user's own playlist the song playing came from or after. When a playlist ends Spotify
+    /// goes on with songs of its choosing, at first still naming the playlist and later not.
+    pub fn source(&self) -> Option<usize> {
+        let l = self.playlists.as_ref().filter(|_| self.now.active)?;
+        let at = |uri: &str| l.iter().position(|p| p.uri == uri);
+        at(if self.now.ctx.is_empty() { &self.home } else { &self.now.ctx }).filter(|&i| l[i].own)
+    }
+
+    /// The playlist the song playing can be added to: its `source`, when the song isn't in it.
+    pub fn add_to(&self) -> Option<&Playlist> {
+        let n = &self.now;
+        let pl = self.source().filter(|_| n.uri.starts_with("spotify:track:")).and_then(|i| self.playlist(i))?;
+        let songs = self.tracks.get(&pl.id).filter(|t| t.readable && !t.loading)?;
+        // The same song from another album counts as being there.
+        let same = |t: &Track| t.uri == n.uri || (!n.from.is_empty() && t.uri == n.from) || (t.name == n.name && t.artists == n.artists);
+        (!songs.items.iter().any(same)).then_some(pl)
     }
 
     pub fn drop_bitmaps(&mut self) {
@@ -711,22 +761,36 @@ impl Ui {
         self.hover == Some(a) || self.drag.is_some_and(|d| d.0 == a)
     }
 
+    /// Under the pointer with the button down: letting go here does it.
+    fn held(&self, a: Act) -> bool {
+        self.pressed == Some(a) && self.hover == Some(a)
+    }
+
+    /// The hover or pressed fill of `a`, if it is either.
+    fn wash(&self, p: &Paint, t: &Theme, r: D2D_RECT_F, a: Act) {
+        if self.hot(a) {
+            wash(p, t, r, self.held(a));
+        }
+    }
+
+    /// The fill of a solid button on `under`: the text colour, fading towards it under the
+    /// pointer and further while pressed.
+    fn solid(&self, t: &Theme, under: Rgb, a: Act) -> Rgb {
+        t.text.mix(under, if self.held(a) { 0.3 } else if self.hot(a) { 0.15 } else { 0.0 })
+    }
+
     /// A square icon button: its hover fill (when enabled) and its hit area.
-    fn button(&mut self, p: &Paint, r: D2D_RECT_F, a: Act, enabled: bool, hover: (Rgb, f32)) {
+    fn button(&mut self, p: &Paint, t: &Theme, r: D2D_RECT_F, a: Act, enabled: bool) {
         if enabled {
-            if self.hot(a) {
-                p.fill(r, 6.0, hover.0, hover.1);
-            }
+            self.wash(p, t, r, a);
             self.add(r, a);
         }
     }
 
     /// An outlined text button (Retry, Sign out, Cancel), `r` tall as given.
     fn outlined(&mut self, p: &Paint, t: &Theme, r: D2D_RECT_F, label: &str, font: Font, a: Act) {
-        if self.hot(a) {
-            p.fill(r, 6.0, t.text, if t.dark { 0.07 } else { 0.06 });
-        }
-        p.outline(r, 6.0, t.edge.mix(t.text, 0.12), 1.0, 1.0);
+        self.wash(p, t, r, a);
+        p.outline(r, R_CTRL, t.edge.mix(t.text, 0.12), 1.0, 1.0);
         p.text(label, font, r, t.text, Align::Center, true);
         self.add(r, a);
     }
@@ -792,11 +856,11 @@ impl Ui {
         self.focus_ring(p, t);
         if let Some(msg) = self.toast.clone() {
             let (w, _) = p.g.measure(&msg, Font::Small, 1000.0);
-            let w = (w + 28.0).min(WIDTH - 32.0);
-            let y = self.dock_top.map_or(self.viewport - 48.0, |d| d - 44.0);
-            let r = rect((WIDTH - w) / 2.0, y, w, 32.0);
-            p.fill(r, 16.0, t.text, 0.96);
-            p.text(&msg, Font::Small, rect(r.left + 14.0, r.top, w - 28.0, 32.0), t.bg, Align::Center, true);
+            let w = (w.ceil() + 24.0).min(WIDTH - INSET * 2.0);
+            let y = self.dock_top.unwrap_or(self.viewport) - INSET - 36.0;
+            let r = rect(((WIDTH - w) / 2.0).round(), y, w, 36.0);
+            popover(p, t, r);
+            p.text(&msg, Font::Small, rect(r.left + 11.0, r.top, w - 22.0, 36.0), t.text, Align::Center, true);
         }
     }
 
@@ -810,66 +874,56 @@ impl Ui {
         let Some(&(r, _)) = self.reachable().iter().find(|h| h.1 == f) else { return };
         let r = D2D_RECT_F { left: r.left - 2.0, top: r.top - 2.0, right: r.right + 2.0, bottom: r.bottom + 2.0 };
         let radius = match f {
-            Act::Toggle | Act::Seek | Act::Volume | Act::ShuffleAll => (r.bottom - r.top) / 2.0,
-            _ => 8.0,
+            Act::Toggle | Act::Seek | Act::Volume => (r.bottom - r.top) / 2.0,
+            _ => R_CTRL + 2.0,
         };
         p.outline(r, radius, t.text, 0.9, 2.0);
     }
 
     // ---- Headers --------------------------------------------------------------------------------
 
-    /// What the view holds ("Playlists", once signed in; the app's name isn't shown), the connection
-    /// status while it is not connected (a list and a player already say it is) and the Settings
-    /// button. Signed out, the header says "Sign in" instead (drawn by the caller).
+    /// What the view holds ("Playlists", once signed in; the app's name isn't shown), "Connecting"
+    /// until the player is ready (the banner says when it is offline) and the Settings button.
+    /// Signed out, the header says "Sign in" instead (drawn by the caller).
     fn header_main(&mut self, p: &Paint, t: &Theme, status: bool) {
         if status {
             p.text("Playlists", Font::Strong, rect(EDGE, 0.0, 120.0, HEADER), t.text, Align::Left, true);
         }
-        let gear = rect(ROW_END + 8.0 - 32.0, 8.0, 32.0, 32.0);
-        self.button(p, gear, Act::Settings, true, (t.hover, 1.0));
-        p.icon(Icon::Sliders, gear.left + 16.0, HEADER / 2.0, 16.0, if self.hot(Act::Settings) { t.text } else { t.muted });
-        if status && self.status != Status::Ready {
-            let (word, dot) = match self.status {
-                Status::Failed => ("Offline", t.bad),
-                _ => ("Connecting", t.warn),
-            };
+        let gear = icon_box(ROW_END - ICON / 2.0, HEADER / 2.0);
+        self.button(p, t, gear, Act::Settings, true);
+        p.icon(Icon::Sliders, ROW_END - ICON / 2.0, HEADER / 2.0, ICON, if self.hot(Act::Settings) { t.text } else { t.muted });
+        if status && !matches!(self.status, Status::Ready | Status::Failed) {
+            let word = "Connecting";
             let w = p.g.measure(word, Font::Small, 200.0).0.ceil();
             let right = gear.left - 8.0;
             p.text(word, Font::Small, rect(right - w, 0.0, w + 2.0, HEADER), t.muted, Align::Left, true);
-            p.circle(right - w - 6.0 - 3.5, HEADER / 2.0, 3.5, dot, 1.0);
+            p.circle(right - w - 6.0 - 3.5, HEADER / 2.0, 3.5, t.warn, 1.0);
         }
     }
 
     fn back_button(&mut self, p: &Paint, t: &Theme) {
-        let back = rect(6.0, 8.0, 32.0, 32.0);
-        self.button(p, back, Act::Back, true, (t.hover, 1.0));
-        p.icon(Icon::Back, back.left + 16.0, HEADER / 2.0, 16.0, t.text);
+        let cx = EDGE + SLOT / 2.0;
+        self.button(p, t, icon_box(cx, HEADER / 2.0), Act::Back, true);
+        p.icon(Icon::Back, cx, HEADER / 2.0, ICON, if self.hot(Act::Back) { t.text } else { t.muted });
     }
 
     fn header_back(&mut self, p: &Paint, t: &Theme, title: &str) {
         self.back_button(p, t);
-        p.text(title, Font::Strong, rect(42.0, 0.0, WIDTH - 50.0, HEADER), t.text, Align::Left, true);
+        p.text(title, Font::Strong, rect(TEXT_X, 0.0, ROW_END - TEXT_X, HEADER), t.text, Align::Left, true);
     }
 
-    /// Back, the playlist's name, "Play" and "Shuffle play".
+    /// Back, the playlist's name, then play and shuffle play, as icons like every other header's.
     fn header_songs(&mut self, p: &Paint, t: &Theme, i: usize) {
         let name = self.playlist(i).map(|p| p.name.clone()).unwrap_or_default();
         self.back_button(p, t);
         let cy = HEADER / 2.0;
-        let shuffle = rect(ROW_END - 28.0, cy - 14.0, 28.0, 28.0);
-        let pw = p.g.measure("Play", Font::Label, 100.0).0.ceil() + 24.0;
-        let play = rect(shuffle.left - 8.0 - pw, cy - 14.0, pw, 28.0);
-        p.text(&name, Font::Strong, rect(42.0, 0.0, play.left - 8.0 - 42.0, HEADER), t.text, Align::Left, true);
-        let hot = self.hot(Act::PlayAll);
-        p.fill(play, 6.0, if hot { t.text.mix(t.bg, 0.15) } else { t.text }, 1.0);
-        p.text("Play", Font::Label, play, t.bg, Align::Center, true);
-        self.add(play, Act::PlayAll);
-        if self.hot(Act::ShuffleAll) {
-            p.fill(shuffle, 6.0, t.hover, 1.0);
-        }
-        p.outline(rect(shuffle.left + 0.5, shuffle.top + 0.5, 27.0, 27.0), 5.5, t.edge, 1.0, 1.0);
-        p.icon(Icon::Shuffle, shuffle.left + 14.0, cy, 13.0, t.text);
-        self.add(shuffle, Act::ShuffleAll);
+        let shuffle = icon_box(ROW_END - ICON / 2.0, cy);
+        let play = rect(shuffle.left - CTRL, shuffle.top, CTRL, CTRL);
+        p.text(&name, Font::Strong, rect(TEXT_X, 0.0, play.left - 8.0 - TEXT_X, HEADER), t.text, Align::Left, true);
+        self.button(p, t, play, Act::PlayAll, true);
+        p.icon(Icon::Play, play.left + CTRL / 2.0, cy, ICON, t.text);
+        self.button(p, t, shuffle, Act::ShuffleAll, true);
+        p.icon(Icon::Shuffle, shuffle.left + CTRL / 2.0, cy, ICON, if self.hot(Act::ShuffleAll) { t.text } else { t.muted });
     }
 
     /// Why the player stopped (or "The player went offline.") with Retry, above the list.
@@ -881,8 +935,8 @@ impl Ui {
         let th = p.g.measure(&msg, Font::Small, tw).1.ceil();
         let h = (th + 20.0).max(ROW);
         let r = rect(INSET, top + INSET, WIDTH - INSET * 2.0, h);
-        p.fill(r, 6.0, t.hover, 1.0);
-        p.outline(r, 6.0, t.edge, 1.0, 1.0);
+        p.fill(r, R_CTRL, t.dock, 1.0);
+        p.outline(r, R_CTRL, t.edge, 1.0, 1.0);
         p.text(&msg, Font::Small, rect(r.left + 8.0, r.top + (h - th) / 2.0, tw, th + 2.0), t.text, Align::Left, false);
         let b = rect(r.right - 6.0 - w, r.top + (h - 28.0) / 2.0, w, 28.0);
         self.outlined(p, t, b, "Retry", Font::Label, Act::Retry);
@@ -901,12 +955,12 @@ impl Ui {
         while y + row <= bottom {
             let w = W[i % W.len()];
             if songs {
-                p.fill(rect(20.0, y + 18.0, 10.0, 8.0), 3.0, t.track, 1.0);
-                p.fill(rect(42.0, y + 10.0, w, 9.0), 3.0, t.track, 1.0);
-                p.fill(rect(42.0, y + 27.0, w * 0.6, 7.0), 3.0, t.track, 1.0);
+                p.fill(rect(EDGE + SLOT / 2.0 - 5.0, y + 18.0, 10.0, 8.0), R_SMALL, t.track, 1.0);
+                p.fill(rect(TEXT_X, y + 10.0, w, 9.0), R_SMALL, t.track, 1.0);
+                p.fill(rect(TEXT_X, y + 27.0, w * 0.6, 8.0), R_SMALL, t.track, 1.0);
             } else {
-                p.fill(rect(EDGE, y + 8.0, 24.0, 24.0), 4.0, t.track, 1.0);
-                p.fill(rect(50.0, y + 15.0, w, 10.0), 3.0, t.track, 1.0);
+                p.fill(rect(EDGE, y + (ROW - SLOT) / 2.0, SLOT, SLOT), R_SMALL, t.track, 1.0);
+                p.fill(rect(TEXT_X, y + 15.0, w, 10.0), R_SMALL, t.track, 1.0);
             }
             y += row;
             i += 1;
@@ -927,14 +981,14 @@ impl Ui {
                 self.note(p, t, &msg, top);
             } else if self.status == Status::Failed {
                 // The banner above says why.
-                self.note(p, t, "Your playlists show here once the player is running.", top);
+                self.note(p, t, "No playlists loaded yet.", top);
             } else {
                 self.skeleton(p, t, top, bottom, false);
             }
             return;
         };
         if n == 0 {
-            self.note(p, t, "You have no playlists yet. Make one in Spotify and it shows up here.", top);
+            self.note(p, t, "No playlists yet. Make one in Spotify.", top);
             return;
         }
         let clip = rect(0.0, top, WIDTH, self.list_height);
@@ -945,17 +999,15 @@ impl Ui {
             let Some(pl) = self.playlist(i).cloned() else { break };
             let y = top + INSET + i as f32 * ROW - self.scroll;
             let row = rect(INSET, y, WIDTH - INSET * 2.0, ROW);
-            if self.hot(Act::Playlist(i)) {
-                p.fill(row, 6.0, t.hover, 1.0);
-            }
-            let cover = rect(EDGE, y + 8.0, 24.0, 24.0);
-            match self.image(p, &pl.img, 24.0) {
-                Some(b) => p.image(&b, cover, 4.0),
+            self.wash(p, t, row, Act::Playlist(i));
+            let cover = rect(EDGE, y + (ROW - SLOT) / 2.0, SLOT, SLOT);
+            match self.image(p, &pl.img, SLOT) {
+                Some(b) => p.image(&b, cover, R_SMALL),
                 None => {
-                    p.fill(cover, 4.0, t.track, 1.0);
+                    p.fill(cover, R_SMALL, t.track, 1.0);
                     // No cover at all (an empty playlist), rather than one still on its way.
                     if pl.img.is_empty() {
-                        p.icon(Icon::Note, cover.left + 12.0, y + ROW / 2.0, 12.0, t.faint);
+                        p.icon(Icon::Note, cover.left + SLOT / 2.0, y + ROW / 2.0, 14.0, t.faint);
                     }
                 }
             }
@@ -972,7 +1024,7 @@ impl Ui {
             } else {
                 0.0
             };
-            let tx = 50.0;
+            let tx = TEXT_X;
             // One accent mark per row: the bars; the name stays in the text colour.
             p.text(&pl.name, Font::Body, rect(tx, y, right - side - 12.0 - tx, ROW), t.text, Align::Left, true);
             if row.bottom > clip.top && row.top < clip.bottom {
@@ -1001,7 +1053,7 @@ impl Ui {
                 if tracks.readable {
                     "This playlist has no songs.".to_string()
                 } else {
-                    "Spotify lists the songs only for playlists you made. Play or shuffle this one with the buttons above.".to_string()
+                    "Spotify only lists the songs of your own playlists. You can still play this one.".to_string()
                 }
             });
             self.note(p, t, &msg, top);
@@ -1019,15 +1071,15 @@ impl Ui {
             let row = rect(INSET, y, WIDTH - INSET * 2.0, SONG_ROW);
             let playable = !tr.uri.is_empty();
             let current = in_ctx && playable && tr.uri == self.now.uri;
-            if playable && self.hot(Act::Track(j)) {
-                p.fill(row, 6.0, t.hover, 1.0);
+            if playable {
+                self.wash(p, t, row, Act::Track(j));
             }
             // The song playing shows the bars (as in the playlists list) in place of its number,
             // the one accent mark in the row.
             if current {
-                p.icon(Icon::Bars, 24.0, y + SONG_ROW / 2.0, 12.0, t.accent_text);
+                p.icon(Icon::Bars, EDGE + SLOT / 2.0, y + SONG_ROW / 2.0, 12.0, t.accent_text);
             } else {
-                p.text(&(j + 1).to_string(), Font::Small, rect(8.0, y, 22.0, SONG_ROW), t.faint, Align::Right, true);
+                p.text(&(j + 1).to_string(), Font::Small, rect(EDGE - 6.0, y, SLOT + 12.0, SONG_ROW), t.faint, Align::Center, true);
             }
             let right = row.right - 8.0;
             let len = if tr.ms > 0 { clock(tr.ms as f64) } else { String::new() };
@@ -1035,7 +1087,7 @@ impl Ui {
             if !len.is_empty() {
                 p.text(&len, Font::Small, rect(right - lw - 2.0, y, lw + 2.0, SONG_ROW), t.faint, Align::Right, true);
             }
-            let tx = 42.0;
+            let tx = TEXT_X;
             let tw = right - lw - 12.0 - tx;
             let ink = if playable { t.text } else { t.faint };
             p.text(&tr.name, Font::Body, rect(tx, y + 5.5, tw, 17.0), ink, Align::Left, true);
@@ -1053,22 +1105,22 @@ impl Ui {
         let overflow = content - self.list_height;
         if overflow > 0.5 && self.list_height > 0.0 {
             let h = (self.list_height * self.list_height / content).max(20.0);
-            let y = self.list_top + (self.list_height - h) * self.scroll / overflow;
+            let y = self.list_top + 3.0 + (self.list_height - 6.0 - h) * self.scroll / overflow;
             p.fill(rect(WIDTH - 5.0, y, 3.0, h), 1.5, t.muted, 0.4);
         }
     }
 
     // ---- The docked player ----------------------------------------------------------------------
 
-    /// The player, top to bottom: the song (cover, title and artist, and the speaker button that
-    /// opens the volume pop-up); the seek bar with the times under it; then shuffle, previous,
-    /// play or pause, next and repeat, spread across the width.
+    /// The player, top to bottom: the song (cover, title and artist, a plus when it isn't in the
+    /// playlist it followed, and the speaker button that opens the volume pop-up); the seek bar with
+    /// the times under it; then shuffle, previous, play or pause, next and repeat, spread across the
+    /// width.
     fn dock(&mut self, p: &Paint, t: &Theme, y0: f32, now: Instant) {
         p.fill(rect(0.0, y0, WIDTH, DOCK), 0.0, t.dock, 1.0);
         p.fill(rect(0.0, y0, WIDTH, 1.0), 0.0, t.line, 1.0);
         let live = self.now.active;
         let dur = self.now.dur_ms;
-        let hover = (t.text, if t.dark { 0.07 } else { 0.06 });
         let off = |c: Rgb| if live { c } else { c.mix(t.dock, 0.55) };
         let (left, right) = (EDGE, WIDTH - EDGE);
 
@@ -1077,37 +1129,45 @@ impl Ui {
         let cy = cover.top + COVER / 2.0;
         let img = self.now.img.clone();
         match self.image(p, &img, COVER).filter(|_| live) {
-            Some(b) => p.image(&b, cover, 5.0),
+            Some(b) => p.image(&b, cover, R_SMALL),
             None => {
-                p.fill(cover, 5.0, t.track, 1.0);
-                p.icon(Icon::Note, cover.left + COVER / 2.0, cy, 14.0, t.faint);
+                p.fill(cover, R_SMALL, t.track, 1.0);
+                p.icon(Icon::Note, cover.left + COVER / 2.0, cy, ICON, t.faint);
             }
         }
         let (title, sub) = if live {
             (self.now.name.clone(), self.now.artists.clone())
         } else if self.status == Status::Failed {
-            ("Nothing playing".to_string(), "Player offline".to_string())
+            // The banner says why.
+            ("Nothing playing".to_string(), String::new())
         } else if self.status != Status::Ready {
             ("Connecting\u{2026}".to_string(), "Starting the player".to_string())
         } else {
             ("Nothing playing".to_string(), "Pick a playlist".to_string())
         };
         // The speaker's icon ends on the right edge, like the counts in the list.
-        let speaker = rect(right + 6.0 - CTRL, cy - CTRL / 2.0, CTRL, CTRL);
+        let speaker = icon_box(right - ICON / 2.0, cy);
         let tx = cover.right + 10.0;
-        let tw = speaker.left - 6.0 - tx;
-        p.text(&title, Font::BodyMedium, rect(tx, cy - 17.0, tw, 17.0), t.text, Align::Left, true);
+        let plus = self.add_to().is_some().then(|| rect(speaker.left - CTRL, speaker.top, CTRL, CTRL));
+        let tw = plus.unwrap_or(speaker).left - 6.0 - tx;
+        let ty = if sub.is_empty() { cy - 8.5 } else { cy - 17.0 };
+        p.text(&title, Font::BodyMedium, rect(tx, ty, tw, 17.0), t.text, Align::Left, true);
         p.text(&sub, Font::Small, rect(tx, cy + 1.0, tw, 16.0), t.muted, Align::Left, true);
+        if let Some(r) = plus {
+            self.button(p, t, r, Act::AddSong, !self.adding);
+            let ink = if self.adding { t.muted.mix(t.dock, 0.55) } else if self.hot(Act::AddSong) { t.text } else { t.muted };
+            p.icon(Icon::Plus, r.left + CTRL / 2.0, cy, ICON, ink);
+        }
         let vol = match self.drag {
             Some((Act::Volume, v)) => v,
             _ => self.volume,
         };
         if self.vol_open && !self.hot(Act::VolumeMenu) {
-            p.fill(speaker, 6.0, hover.0, hover.1);
+            wash(p, t, speaker, false);
         }
-        self.button(p, speaker, Act::VolumeMenu, true, hover);
+        self.button(p, t, speaker, Act::VolumeMenu, true);
         let ink = if self.vol_open || self.hot(Act::VolumeMenu) { t.text } else { t.muted };
-        p.icon(if vol <= 0.001 { Icon::Mute } else { Icon::Volume }, speaker.left + CTRL / 2.0, cy, 14.0, ink);
+        p.icon(if vol <= 0.001 { Icon::Mute } else { Icon::Volume }, speaker.left + CTRL / 2.0, cy, ICON, ink);
 
         // 2. Seek: the bar across the full width, the time so far and the song's length under it.
         // It can be clicked or dragged; under the pointer it shows its handle.
@@ -1119,14 +1179,9 @@ impl Ui {
         };
         let frac = if timed { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
         self.seek_bar = (left, right);
-        p.fill(rect(left, sy - 1.5, right - left, 3.0), 1.5, t.track, 1.0);
-        let fx = left + (right - left) * frac;
+        slider(p, t, (left, right), sy, frac, timed && self.hot(Act::Seek));
         if timed {
-            p.fill(rect(left, sy - 1.5, (fx - left).max(3.0), 3.0), 1.5, t.accent, 1.0);
             self.add(rect(left - 6.0, sy - 8.0, right - left + 12.0, 16.0), Act::Seek);
-            if self.hot(Act::Seek) {
-                p.circle(fx.clamp(left + 5.0, right - 5.0), sy, 5.0, t.text, 1.0);
-            }
         }
         let (elapsed, total) = if timed { (clock(pos), clock(dur)) } else { ("-:--".to_string(), "-:--".to_string()) };
         let ty = sy + 6.0;
@@ -1135,68 +1190,51 @@ impl Ui {
 
         // 3. The controls, evenly spread: play in the middle, and shuffle and repeat with their
         // icons on the ends of the seek bar.
-        let cy = ty + 13.0 + 3.0 + PLAY / 2.0;
+        let cy = ty + 13.0 + 4.0 + PLAY / 2.0;
         let mid = WIDTH / 2.0;
-        let gap = (right - left - 14.0) / 4.0;
-        let at = |cx: f32| rect(cx - CTRL / 2.0, cy - CTRL / 2.0, CTRL, CTRL);
-        let (shuffle, prev, next, repeat) = (at(left + 7.0), at(mid - gap), at(mid + gap), at(right - 7.0));
+        let gap = (right - left - ICON) / 4.0;
+        let (first, last) = (left + ICON / 2.0, right - ICON / 2.0);
         let play = rect(mid - PLAY / 2.0, cy - PLAY / 2.0, PLAY, PLAY);
-        self.button(p, shuffle, Act::Shuffle, live, hover);
-        p.icon(Icon::Shuffle, left + 7.0, cy, 14.0, if live && self.now.shuffle { t.accent_text } else { off(t.muted) });
-        self.button(p, prev, Act::Prev, live, hover);
-        p.icon(Icon::Prev, mid - gap, cy, 15.0, off(t.text));
-        let fill = if !live {
-            t.text.mix(t.dock, 0.55)
-        } else if self.hot(Act::Toggle) {
-            t.text.mix(t.dock, 0.15)
-        } else {
-            t.text
-        };
+        // Shuffle and repeat: when on, the accent and a dot under the icon.
+        let repeat = if self.now.repeat == 2 { Icon::RepeatOne } else { Icon::Repeat };
+        for (cx, act, icon, on) in [(first, Act::Shuffle, Icon::Shuffle, self.now.shuffle), (last, Act::Repeat, repeat, self.now.repeat > 0)] {
+            self.button(p, t, icon_box(cx, cy), act, live);
+            let on = live && on;
+            p.icon(icon, cx, cy, ICON, if on { t.accent_text } else { off(t.muted) });
+            if on {
+                p.circle(cx, cy + 12.0, 1.5, t.accent_text, 1.0);
+            }
+        }
+        for (cx, act, icon) in [(mid - gap, Act::Prev, Icon::Prev), (mid + gap, Act::Next, Icon::Next)] {
+            self.button(p, t, icon_box(cx, cy), act, live);
+            p.icon(icon, cx, cy, ICON, off(t.text));
+        }
+        let fill = if live { self.solid(t, t.dock, Act::Toggle) } else { t.text.mix(t.dock, 0.55) };
         // The one round control.
         p.circle(mid, cy, PLAY / 2.0, fill, 1.0);
         let glyph = if live && !self.now.paused { Icon::Pause } else { Icon::Play };
-        p.icon(glyph, mid, cy, 12.0, t.dock);
+        p.icon(glyph, mid, cy, 14.0, t.dock);
         if live {
             self.add(play, Act::Toggle);
-        }
-        self.button(p, next, Act::Next, live, hover);
-        p.icon(Icon::Next, mid + gap, cy, 15.0, off(t.text));
-        self.button(p, repeat, Act::Repeat, live, hover);
-        p.icon(Icon::Repeat, right - 7.0, cy, 14.0, if live && self.now.repeat > 0 { t.accent_text } else { off(t.muted) });
-        if live && self.now.repeat == 2 {
-            // Repeat the song: a small "1" on the icon.
-            let (bx, by) = (right - 7.0 + 6.5, cy - 6.0);
-            p.fill(rect(bx - 5.0, by - 5.0, 10.0, 10.0), 3.0, t.dock, 1.0);
-            p.text("1", Font::Tiny, rect(bx - 6.0, by - 7.0, 12.0, 14.0), t.accent_text, Align::Center, true);
         }
     }
 
     /// The volume pop-up, above the player's speaker button: mute, the slider and the level.
     fn volume_menu(&mut self, p: &Paint, t: &Theme, dock: f32) {
-        let r = rect(WIDTH - 8.0 - POP_W, dock - 6.0 - POP_H, POP_W, POP_H);
-        for s in 1..=4 {
-            let s = s as f32 * 1.5;
-            p.fill(rect(r.left - s, r.top - s + 3.0, POP_W + s * 2.0, POP_H + s * 2.0), 8.0 + s, Rgb(0), if t.dark { 0.06 } else { 0.035 });
-        }
-        p.fill(r, 8.0, if t.dark { t.dock.mix(t.text, 0.05) } else { Rgb(0xFFFFFF) }, 1.0);
-        p.outline(r, 8.0, t.edge, 1.0, 1.0);
+        let r = rect(WIDTH - INSET - POP_W, dock - INSET - POP_H, POP_W, POP_H);
+        popover(p, t, r);
         self.pop = Some((r, self.hits.len()));
         let cy = r.top + POP_H / 2.0;
-        let hover = (t.text, if t.dark { 0.07 } else { 0.06 });
         let vol = match self.drag {
             Some((Act::Volume, v)) => v,
             _ => self.volume,
         };
-        let mute = rect(r.left + 4.0, cy - 16.0, 32.0, 32.0);
-        self.button(p, mute, Act::Mute, true, hover);
-        p.icon(if vol <= 0.001 { Icon::Mute } else { Icon::Volume }, mute.left + 16.0, cy, 15.0, if self.hot(Act::Mute) { t.text } else { t.muted });
+        let mute = icon_box(r.left + INSET + CTRL / 2.0, cy);
+        self.button(p, t, mute, Act::Mute, true);
+        p.icon(if vol <= 0.001 { Icon::Mute } else { Icon::Volume }, mute.left + CTRL / 2.0, cy, ICON, if self.hot(Act::Mute) { t.text } else { t.muted });
         let (v0, v1) = (mute.right + 6.0, r.right - 12.0 - 30.0 - 6.0);
         self.vol_bar = (v0, v1);
-        let ink = if self.hot(Act::Volume) { t.text } else { t.muted };
-        p.fill(rect(v0, cy - 2.0, v1 - v0, 4.0), 2.0, t.track, 1.0);
-        let fx = v0 + (v1 - v0) * vol.clamp(0.0, 1.0);
-        p.fill(rect(v0, cy - 2.0, fx - v0, 4.0), 2.0, ink, 1.0);
-        p.circle(fx.clamp(v0 + 6.0, v1 - 6.0), cy, 6.0, ink, 1.0);
+        slider(p, t, (v0, v1), cy, vol.clamp(0.0, 1.0), true);
         self.add(rect(v0 - 6.0, cy - 10.0, v1 - v0 + 12.0, 20.0), Act::Volume);
         let level = format!("{}%", (vol.clamp(0.0, 1.0) * 100.0).round() as u32);
         p.text(&level, Font::Tiny, rect(r.right - 12.0 - 30.0, cy - 7.0, 30.0, 14.0), t.faint, Align::Right, true);
@@ -1204,9 +1242,9 @@ impl Ui {
 
     // ---- Signed out -----------------------------------------------------------------------------
 
-    /// The screen before the library: signing in, waiting for the browser, the player starting or
-    /// failing to. Laid out like the other screens: content from the top, under the header, and
-    /// the one action pinned to the foot of the flyout.
+    /// The screen before the library: what signing in takes, waiting for the browser, the player
+    /// starting or failing to. Laid out like the other screens: content from the top, under the
+    /// header, and the one action pinned to the foot of the flyout.
     fn signin(&mut self, p: &Paint, t: &Theme, top: f32, bottom: f32) {
         let x = EDGE;
         let w = ROW_END - x;
@@ -1217,6 +1255,7 @@ impl Ui {
             *y += h;
         };
         let failed_msg;
+        // Signed out, the header's "Sign in" is the title.
         let (title, body, action): (&str, &str, Option<(&str, Act, bool)>) = match self.status {
             Status::Waiting => (
                 "Finish in your browser",
@@ -1228,15 +1267,13 @@ impl Ui {
                 failed_msg = if self.status_msg.is_empty() { "Something went wrong.".to_string() } else { self.status_msg.clone() };
                 ("The player can\u{2019}t start", failed_msg.as_str(), Some(("Try again", Act::Retry, true)))
             }
-            _ => (
-                "Your playlists, on the taskbar",
-                "Sign in once and Aux plays them right here, without the Spotify app.",
-                Some(("Sign in", Act::SignIn, true)),
-            ),
+            _ => ("", "", Some(("Sign in", Act::SignIn, true))),
         };
-        p.text(title, Font::Title, rect(x, y, w, 22.0), t.text, Align::Left, true);
-        y += 30.0;
-        para(p, &mut y, body, Font::Body, t.muted);
+        if !title.is_empty() {
+            p.text(title, Font::Title, rect(x, y, w, 22.0), t.text, Align::Left, true);
+            y += 30.0;
+            para(p, &mut y, body, Font::Body, t.muted);
+        }
 
         if self.status == Status::Waiting {
             // The same status line as the header's Connecting: a dot and a word.
@@ -1247,17 +1284,16 @@ impl Ui {
 
         if self.status == Status::SignedOut {
             // What it takes, as numbered steps like the browser page's.
-            y += 22.0;
             p.text("You\u{2019}ll need", Font::Small, rect(x, y, w, 16.0), t.faint, Align::Left, true);
             y += 26.0;
             let items = [
-                ("Spotify Premium", "Free accounts can\u{2019}t play outside Spotify\u{2019}s own apps."),
-                ("A Spotify app of your own", "It\u{2019}s free. Your browser walks you through it in a couple of minutes."),
+                ("Spotify Premium", "Free accounts can\u{2019}t play in Aux."),
+                ("A Spotify app of your own", "Free. Your browser shows you how."),
             ];
-            let (tx, tw) = (x + 22.0 + 12.0, ROW_END - x - 22.0 - 12.0);
+            let (tx, tw) = (TEXT_X, ROW_END - TEXT_X);
             for (i, (head, note)) in items.iter().enumerate() {
-                let n = rect(x, y, 22.0, 22.0);
-                p.fill(n, 6.0, t.track, 1.0);
+                let n = rect(x, y - 3.0, SLOT, SLOT);
+                p.fill(n, R_CTRL, t.track, 1.0);
                 p.text(&(i + 1).to_string(), Font::Label, n, t.text, Align::Center, true);
                 p.text(head, Font::BodyMedium, rect(tx, y, tw, 22.0), t.text, Align::Left, true);
                 let nh = p.g.measure(note, Font::Small, tw).1.ceil();
@@ -1274,7 +1310,7 @@ impl Ui {
         if let Some((label, act, solid)) = action {
             let r = rect(x, bottom - EDGE - 32.0, w, 32.0);
             if solid {
-                p.fill(r, 6.0, if self.hot(act) { t.text.mix(t.bg, 0.15) } else { t.text }, 1.0);
+                p.fill(r, R_CTRL, self.solid(t, t.bg, act), 1.0);
                 p.text(label, Font::Label, r, t.bg, Align::Center, true);
                 self.add(r, act);
             } else {
@@ -1301,40 +1337,41 @@ impl Ui {
         // Theme: the three words, the chosen one on a soft pill; no boxed track.
         label("Theme", y, 100.0);
         let names = ["System", "Light", "Dark"];
-        let widths: Vec<f32> = names.iter().map(|n| p.g.measure(n, Font::Label, 100.0).0.ceil() + 20.0).collect();
-        let mut x = ROW_END - widths.iter().sum::<f32>();
+        let widths: Vec<f32> = names.iter().map(|n| p.g.measure(n, Font::Label, 100.0).0.ceil() + 16.0).collect();
+        // The last word ends on the margin; its pill, like every hover fill, reaches 8 past it.
+        const GAP: f32 = 4.0;
+        let mut x = ROW_END + 8.0 - widths.iter().sum::<f32>() - GAP * 2.0;
         for (i, (name, w)) in names.iter().zip(&widths).enumerate() {
             let r = rect(x, y + (ROW_H - 28.0) / 2.0, *w, 28.0);
             let act = Act::Theme(i as u8);
             let on = self.flags.theme == i as u8;
             if on {
-                p.fill(r, 7.0, t.track, 1.0);
-            } else if self.hot(act) {
-                p.fill(r, 7.0, t.hover, 1.0);
+                p.fill(r, R_CTRL, t.track, 1.0);
+            } else {
+                self.wash(p, t, r, act);
             }
             let ink = if on || self.hot(act) { t.text } else { t.muted };
             p.text(name, Font::Label, r, ink, Align::Center, true);
             self.add(r, act);
-            x += w;
+            x += w + GAP;
         }
         y += ROW_H;
 
-        // Accent: rounded squares, the chosen one ringed; the last ring ends on the margin.
+        // Accent: squares like the tick boxes under them, the chosen one ticked.
         label("Accent", y, 120.0);
         let n = gfx::ACCENTS.len();
-        let step = 26.0;
+        let step = 28.0;
         let cy = y + ROW_H / 2.0;
         for (i, (c, _)) in gfx::ACCENTS.iter().enumerate() {
-            let cx = ROW_END - 11.0 - (n - 1 - i) as f32 * step;
+            let cx = ROW_END - 8.0 - (n - 1 - i) as f32 * step;
             let act = Act::Accent(i);
-            let ring = rect(cx - 11.0, cy - 11.0, 22.0, 22.0);
+            let r = icon_box(cx, cy);
+            self.wash(p, t, r, act);
+            p.fill(rect(cx - 8.0, cy - 8.0, 16.0, 16.0), R_SMALL, *c, 1.0);
             if self.flags.accent == i {
-                p.outline(ring, 6.5, t.text, 1.0, 1.5);
-            } else if self.hot(act) {
-                p.outline(ring, 6.5, t.faint, 1.0, 1.0);
+                tick(p, cx, cy);
             }
-            p.fill(rect(cx - 7.0, cy - 7.0, 14.0, 14.0), 4.0, *c, 1.0);
-            self.add(rect(cx - step / 2.0, y + 6.0, step, ROW_H - 12.0), act);
+            self.add(r, act);
         }
         y += ROW_H;
 
@@ -1350,9 +1387,7 @@ impl Ui {
         ];
         for (text, act, on) in ticks {
             let row = rect(INSET, y, WIDTH - INSET * 2.0, ROW_H);
-            if self.hot(act) {
-                p.fill(row, 6.0, t.hover, 1.0);
-            }
+            self.wash(p, t, row, act);
             label(text, y, 200.0);
             tick_box(p, t, ROW_END, y + ROW_H / 2.0, on, self.hot(act));
             self.add(row, act);
@@ -1372,17 +1407,15 @@ impl Ui {
             let sw = 8.0 + p.g.measure("Sign out", Font::Label, 100.0).0.ceil() + 8.0;
             let b = rect(ROW_END + 8.0 - sw, y + (ROW_H - 28.0) / 2.0, sw, 28.0);
             label(&who, y, b.left - 12.0 - EDGE);
-            if self.hot(Act::SignOut) {
-                p.fill(b, 6.0, t.hover, 1.0);
-            }
+            self.wash(p, t, b, Act::SignOut);
             let ink = if self.hot(Act::SignOut) { t.text } else { t.muted };
             p.text("Sign out", Font::Label, rect(b.left + 8.0, b.top, sw - 16.0 + 2.0, 28.0), ink, Align::Left, true);
             self.add(b, Act::SignOut);
         }
-        // Footer: the version and Quit, under a hairline inset like the rules between the groups
-        // (as in AccountSwitcher).
+        // Footer: the version and Quit, on the same bar as the player on the other screens.
         let fy = bottom - HEADER;
-        p.fill(rect(EDGE, fy - 1.0, WIDTH - EDGE * 2.0, 1.0), 0.0, t.line, 1.0);
+        p.fill(rect(0.0, fy - 1.0, WIDTH, HEADER + 1.0), 0.0, t.dock, 1.0);
+        p.fill(rect(0.0, fy - 1.0, WIDTH, 1.0), 0.0, t.line, 1.0);
         // The version, which checks for an update when clicked (in the installed copy), with how
         // that went in its place.
         let version = match self.updates {
@@ -1394,24 +1427,62 @@ impl Ui {
         let vw = p.g.measure(&version, Font::Small, 200.0).0.ceil();
         let vr = rect(EDGE - 8.0, fy + (HEADER - 28.0) / 2.0, vw + 16.0, 28.0);
         let hot = clickable && self.hot(Act::CheckUpdates);
-        if hot {
-            p.fill(vr, 6.0, t.hover, 1.0);
+        if clickable {
+            self.wash(p, t, vr, Act::CheckUpdates);
         }
         p.text(&version, Font::Small, rect(EDGE, fy, vw + 2.0, HEADER), if hot { t.text } else { t.faint }, Align::Left, true);
         if clickable {
             self.add(vr, Act::CheckUpdates);
         }
-        let qw = 8.0 + 14.0 + 7.0 + p.g.measure("Quit", Font::Label, 100.0).0.ceil() + 8.0;
+        let qw = 8.0 + ICON + 6.0 + p.g.measure("Quit", Font::Label, 100.0).0.ceil() + 8.0;
         let quit = rect(ROW_END + 8.0 - qw, fy + (HEADER - 28.0) / 2.0, qw, 28.0);
-        if self.hot(Act::Quit) {
-            p.fill(quit, 6.0, t.hover, 1.0);
-        }
+        self.wash(p, t, quit, Act::Quit);
         // Quiet until under the pointer, like Sign out above.
         let ink = if self.hot(Act::Quit) { t.text } else { t.muted };
-        p.icon(Icon::Power, quit.left + 8.0 + 7.0, fy + HEADER / 2.0, 14.0, ink);
-        p.text("Quit", Font::Label, rect(quit.left + 29.0, quit.top, qw - 29.0 - 8.0 + 2.0, 28.0), ink, Align::Left, true);
+        p.icon(Icon::Power, quit.left + 8.0 + ICON / 2.0, fy + HEADER / 2.0, ICON, ink);
+        p.text("Quit", Font::Label, rect(quit.left + 30.0, quit.top, qw - 30.0 - 8.0 + 2.0, 28.0), ink, Align::Left, true);
         self.add(quit, Act::Quit);
     }
+}
+
+/// The one hover fill, for rows and buttons on any surface, and its stronger one while pressed.
+fn wash(p: &Paint, t: &Theme, r: D2D_RECT_F, held: bool) {
+    let a = if t.dark { 0.07 } else { 0.06 };
+    p.fill(r, R_CTRL, t.text, if held { a * 2.0 } else { a });
+}
+
+/// The square an icon button takes up, centred on (cx, cy).
+fn icon_box(cx: f32, cy: f32) -> D2D_RECT_F {
+    rect(cx - CTRL / 2.0, cy - CTRL / 2.0, CTRL, CTRL)
+}
+
+/// What floats above the rest (the volume pop-up and messages): a raised surface with an edge and
+/// a soft shadow.
+fn popover(p: &Paint, t: &Theme, r: D2D_RECT_F) {
+    for s in 1..=4 {
+        let s = s as f32 * 1.5;
+        let shadow = D2D_RECT_F { left: r.left - s, top: r.top - s + 3.0, right: r.right + s, bottom: r.bottom + s + 3.0 };
+        p.fill(shadow, R_POP + s, Rgb(0), if t.dark { 0.06 } else { 0.035 });
+    }
+    p.fill(r, R_POP, if t.dark { t.dock.mix(t.text, 0.05) } else { Rgb(0xFFFFFF) }, 1.0);
+    p.outline(r, R_POP, t.edge.mix(t.text, 0.06), 1.0, 1.0);
+}
+
+/// A slider from `x.0` to `x.1`, filled to `frac`, with its handle when `handle`.
+fn slider(p: &Paint, t: &Theme, x: (f32, f32), cy: f32, frac: f32, handle: bool) {
+    p.fill(rect(x.0, cy - 2.0, x.1 - x.0, 4.0), 2.0, t.track, 1.0);
+    let fx = x.0 + (x.1 - x.0) * frac;
+    if frac > 0.0 {
+        p.fill(rect(x.0, cy - 2.0, (fx - x.0).max(4.0), 4.0), 2.0, t.accent, 1.0);
+    }
+    if handle {
+        p.circle(fx.clamp(x.0 + 6.0, x.1 - 6.0), cy, 6.0, t.text, 1.0);
+    }
+}
+
+/// The tick on a filled 16-unit square: dark, which reads on every accent.
+fn tick(p: &Paint, cx: f32, cy: f32) {
+    p.polyline(&[(cx - 3.8, cy + 0.2), (cx - 1.1, cy + 2.9), (cx + 3.8, cy - 2.7)], Rgb(0x111113), 1.75);
 }
 
 /// A tick box whose right edge is at `right`, centred on `cy`: filled with the accent and ticked
@@ -1419,12 +1490,11 @@ impl Ui {
 fn tick_box(p: &Paint, t: &Theme, right: f32, cy: f32, on: bool, hot: bool) {
     let r = rect(right - 16.0, cy - 8.0, 16.0, 16.0);
     if on {
-        p.fill(r, 4.0, t.accent, 1.0);
-        let (x, y) = (r.left, r.top);
-        p.polyline(&[(x + 4.0, y + 8.3), (x + 6.9, y + 11.0), (x + 12.0, y + 5.3)], Rgb(0xFFFFFF), 1.8);
+        p.fill(r, R_SMALL, t.accent, 1.0);
+        tick(p, right - 8.0, cy);
     } else {
         let edge = if hot { t.muted } else { t.faint };
-        p.outline(rect(r.left + 0.5, r.top + 0.5, 15.0, 15.0), 3.5, edge, 1.0, 1.2);
+        p.outline(r, R_SMALL, edge, 1.0, 1.0);
     }
 }
 

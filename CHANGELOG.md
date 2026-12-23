@@ -4,6 +4,31 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- A **+** beside the speaker when Spotify plays a song that isn't in your playlist after it ends: click it to add
+  the song to that playlist. If you are already signed in, your browser asks once whether Aux may do this.
+
+### Changed
+
+- Every screen now shares the same spacing, icons, line thickness, corners, sliders and hover colour. Playlist
+  covers are larger, shuffle and repeat show a dot when they are on, and messages look like the volume pop-up.
+- Eight icons are redrawn so they are sharp at normal screen size, buttons change shade while you press them, and messages
+  are shorter.
+- The sign-in screen and the pages in your browser are simpler and match Aux, light or dark. When you sign in
+  again, the setup steps are folded away.
+- **Play** and **Shuffle** at the top of a playlist are now plain icons, like the other buttons.
+- The keyboard's Play key plays your last playlist when nothing is playing, like the button on the taskbar.
+- The list no longer glides when animations are turned off in Windows.
+
+### Fixed
+
+- Dragging the player along the taskbar: it no longer slides over your apps and then jumps when you let go. It
+  hops past them as you drag, stays exactly where you drop it, and closes the open window first.
+- Signing out just as Spotify renewed your sign-in could bring it back the next time Aux started.
+- Play and Pause in Windows' own media controls could do the opposite of what they say.
+- Aux now restarts its player when the part that plays the music crashes.
+
 ## [0.2.5] - 2026-12-14
 
 An important update, so it installs by itself in the background.

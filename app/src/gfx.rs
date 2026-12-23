@@ -38,7 +38,6 @@ pub struct Theme {
     pub bg: Rgb,
     /// Recessed surfaces: progress tracks and empty cover art.
     pub track: Rgb,
-    pub hover: Rgb,
     pub line: Rgb,
     pub edge: Rgb,
     pub text: Rgb,
@@ -47,7 +46,7 @@ pub struct Theme {
     pub accent: Rgb,
     /// The accent as text, readable at 4.5:1 on the background.
     pub accent_text: Rgb,
-    /// The docked player's background.
+    /// The bar at the foot of the flyout: the docked player, and Settings' version and Quit.
     pub dock: Rgb,
     /// Status dot: connecting.
     pub warn: Rgb,
@@ -75,7 +74,6 @@ impl Theme {
                 dark,
                 bg: Rgb(0x111113),
                 track: Rgb(0x27272A),
-                hover: Rgb(0x1B1B1E),
                 line: Rgb(0x222225),
                 edge: Rgb(0x2A2A2E),
                 text: Rgb(0xFAFAFA),
@@ -92,7 +90,6 @@ impl Theme {
                 dark,
                 bg: Rgb(0xFAFAFA),
                 track: Rgb(0xE4E4E7),
-                hover: Rgb(0xEBEBEE),
                 line: Rgb(0xEBEBEE),
                 edge: Rgb(0xE2E2E6),
                 text: Rgb(0x18181B),
@@ -115,9 +112,6 @@ pub enum Font {
     BodyMedium,
     Small,
     Label,
-    /// Segoe Fluent Icons (or MDL2 Assets on Windows 10) for the control glyphs.
-    Icon,
-    IconSmall,
     /// 13/600: the flyout's header titles.
     Strong,
     /// 11: the taskbar widget's artist line and the dock's time.
@@ -132,18 +126,12 @@ impl Font {
             Font::BodyMedium => (13.0, DWRITE_FONT_WEIGHT_MEDIUM),
             Font::Small => (12.0, DWRITE_FONT_WEIGHT_NORMAL),
             Font::Label => (12.0, DWRITE_FONT_WEIGHT_MEDIUM),
-            Font::Icon => (16.0, DWRITE_FONT_WEIGHT_NORMAL),
-            Font::IconSmall => (14.0, DWRITE_FONT_WEIGHT_NORMAL),
             Font::Strong => (13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
             Font::Tiny => (11.0, DWRITE_FONT_WEIGHT_NORMAL),
         }
     }
     /// In declaration order: a font's index here is its format's index.
-    const ALL: [Font; 9] =
-        [Font::Title, Font::Body, Font::BodyMedium, Font::Small, Font::Label, Font::Icon, Font::IconSmall, Font::Strong, Font::Tiny];
-    fn is_icon(self) -> bool {
-        matches!(self, Font::Icon | Font::IconSmall)
-    }
+    const ALL: [Font; 7] = [Font::Title, Font::Body, Font::BodyMedium, Font::Small, Font::Label, Font::Strong, Font::Tiny];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,6 +148,9 @@ pub enum Icon {
     Sliders,
     Back,
     Power,
+    Plus,
+    /// Repeat, with a 1: repeat the song.
+    RepeatOne,
     /// The "playing" bars beside a playlist.
     Bars,
 }
@@ -176,7 +167,6 @@ pub struct Gfx {
     pub dw: IDWriteFactory,
     collection: Option<IDWriteFontCollection>,
     family: HSTRING,
-    icons: HSTRING,
     formats: Vec<IDWriteTextFormat>,
     tnum: IDWriteTypography,
     round: ID2D1StrokeStyle,
@@ -190,7 +180,6 @@ impl Gfx {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let collection = load_geist(&dw);
             let family = if collection.is_some() { HSTRING::from("Geist") } else { HSTRING::from("Segoe UI Variable Text") };
-            let icons = HSTRING::from(if has_family(&dw, "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" });
             let tnum = dw.CreateTypography()?;
             tnum.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
             let round = d2d.CreateStrokeStyle(
@@ -202,7 +191,7 @@ impl Gfx {
                 },
                 None,
             )?;
-            let mut g = Gfx { d2d, dw, collection, family, icons, formats: Vec::new(), tnum, round, ellipsis: None };
+            let mut g = Gfx { d2d, dw, collection, family, formats: Vec::new(), tnum, round, ellipsis: None };
             for f in Font::ALL {
                 let tf = g.make_format(f)?;
                 g.formats.push(tf);
@@ -215,8 +204,7 @@ impl Gfx {
     fn make_format(&self, f: Font) -> windows::core::Result<IDWriteTextFormat> {
         let (size, weight) = f.spec();
         unsafe {
-            let (family, coll) = if f.is_icon() { (&self.icons, None) } else { (&self.family, self.collection.as_ref()) };
-            let tf = self.dw.CreateTextFormat(family, coll, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+            let tf = self.dw.CreateTextFormat(&self.family, self.collection.as_ref(), weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
             tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             Ok(tf)
         }
@@ -273,17 +261,28 @@ impl Gfx {
     }
 }
 
-fn has_family(dw: &IDWriteFactory, name: &str) -> bool {
-    unsafe {
-        let mut coll = None;
-        if dw.GetSystemFontCollection(&mut coll, false).is_err() {
-            return false;
-        }
-        let Some(coll) = coll else { return false };
-        let mut index = 0u32;
-        let mut exists = windows::core::BOOL(0);
-        coll.FindFamilyName(&HSTRING::from(name), &mut index, &mut exists).is_ok() && exists.as_bool()
-    }
+/// Points along part of a circle, from `a` to `b` degrees (0 to the right, 90 down).
+fn arc(x: f32, y: f32, r: f32, a: f32, b: f32) -> Vec<(f32, f32)> {
+    let steps = ((b - a).abs() / 15.0).ceil() as usize;
+    (0..=steps)
+        .map(|s| {
+            let t = (a + (b - a) * s as f32 / steps as f32).to_radians();
+            (x + r * t.cos(), y + r * t.sin())
+        })
+        .collect()
+}
+
+/// Points along a cubic Bézier curve.
+fn curve(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)) -> Vec<(f32, f32)> {
+    let steps = 8;
+    (0..=steps)
+        .map(|s| {
+            let t = s as f32 / steps as f32;
+            let u = 1.0 - t;
+            let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            (a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1)
+        })
+        .collect()
 }
 
 /// Unpacks the embedded Geist WOFF2 and builds a private font collection from it.
@@ -377,56 +376,70 @@ impl<'a> Paint<'a> {
     }
 
     /// One of the app's line icons (24-unit drawings, as in the design), `size` units wide,
-    /// centred on (cx, cy).
+    /// centred on (cx, cy). Every icon has the same line weight, whatever its size.
     pub fn icon(&self, i: Icon, cx: f32, cy: f32, size: f32, c: Rgb) {
         let k = size / 24.0;
         let at = |x: f32, y: f32| (cx + (x - 12.0) * k, cy + (y - 12.0) * k);
         let pts = |v: &[(f32, f32)]| v.iter().map(|&(x, y)| at(x, y)).collect::<Vec<_>>();
-        let stroke = 1.8 * k;
+        let stroke = 1.5;
         let line = |v: &[(f32, f32)], w: f32| self.polyline(&pts(v), c, w);
-        let solid = |v: &[(f32, f32)]| self.shape(&pts(v), c);
+        let solid = |v: &[(f32, f32)]| self.shape(&pts(v), c, 2.4 * k);
         let bar = |x: f32, y: f32, w: f32, h: f32| {
             let (l, t) = at(x, y);
-            self.fill(rect(l, t, w * k, h * k), 0.6 * k, c, 1.0);
+            self.fill(rect(l, t, w * k, h * k), 1.2 * k, c, 1.0);
+        };
+        // On a 16-unit grid instead: a unit is a pixel at 16, and lines run through pixel centres.
+        let crisp = |v: &[(f32, f32)]| {
+            let k = size / 16.0;
+            let v: Vec<_> = v.iter().map(|&(x, y)| (cx + (x - 8.0) * k, cy + (y - 8.0) * k)).collect();
+            self.polyline(&v, c, stroke);
         };
         match i {
             Icon::Prev => {
-                bar(6.0, 5.0, 2.0, 14.0);
-                solid(&[(20.0, 5.0), (20.0, 19.0), (9.0, 12.0)]);
+                line(&[(5.5, 6.0), (5.5, 18.0)], stroke);
+                solid(&[(18.5, 6.5), (18.5, 17.5), (10.0, 12.0)]);
             }
             Icon::Next => {
-                bar(16.0, 5.0, 2.0, 14.0);
-                solid(&[(4.0, 5.0), (4.0, 19.0), (15.0, 12.0)]);
+                line(&[(18.5, 6.0), (18.5, 18.0)], stroke);
+                solid(&[(5.5, 6.5), (5.5, 17.5), (14.0, 12.0)]);
             }
-            Icon::Play => solid(&[(7.0, 4.0), (7.0, 20.0), (20.0, 12.0)]),
+            Icon::Play => solid(&[(8.0, 5.5), (8.0, 18.5), (18.5, 12.0)]),
             Icon::Pause => {
                 bar(6.0, 4.0, 4.0, 16.0);
                 bar(14.0, 4.0, 4.0, 16.0);
             }
             Icon::Shuffle => {
-                line(&[(16.0, 3.0), (21.0, 3.0), (21.0, 8.0)], stroke);
-                line(&[(4.0, 20.0), (21.0, 3.0)], stroke);
-                line(&[(21.0, 16.0), (21.0, 21.0), (16.0, 21.0)], stroke);
-                line(&[(15.0, 15.0), (21.0, 21.0)], stroke);
-                line(&[(4.0, 4.0), (9.0, 9.0)], stroke);
+                crisp(&[&[(1.5, 4.5)][..], &curve((3.3, 4.5), (4.5, 4.5), (5.5, 5.0), (6.2, 6.0)), &curve((9.3, 10.0), (10.0, 11.0), (11.0, 11.5), (12.2, 11.5)), &[(14.5, 11.5)]].concat());
+                crisp(&[&[(1.5, 11.5)][..], &curve((3.3, 11.5), (4.4, 11.5), (5.3, 11.1), (6.0, 10.3))].concat());
+                crisp(&[&curve((9.5, 5.7), (10.2, 4.9), (11.1, 4.5), (12.2, 4.5))[..], &[(14.5, 4.5)]].concat());
+                crisp(&[(12.5, 2.5), (14.5, 4.5), (12.5, 6.5)]);
+                crisp(&[(12.5, 9.5), (14.5, 11.5), (12.5, 13.5)]);
             }
-            Icon::Repeat => {
-                line(&[(17.0, 2.0), (21.0, 6.0), (17.0, 10.0)], stroke);
-                line(&[(3.0, 11.0), (3.0, 9.0), (3.4, 7.5), (4.5, 6.4), (6.0, 6.0), (21.0, 6.0)], stroke);
-                line(&[(7.0, 22.0), (3.0, 18.0), (7.0, 14.0)], stroke);
-                line(&[(21.0, 13.0), (21.0, 15.0), (20.6, 16.5), (19.5, 17.6), (18.0, 18.0), (3.0, 18.0)], stroke);
+            Icon::Repeat | Icon::RepeatOne => {
+                // The 1 takes the upper arrow's place: inside the loop it would be too small to read.
+                let (end, low) = if i == Icon::RepeatOne {
+                    crisp(&[(11.5, 3.5), (13.5, 2.5), (13.5, 7.0)]);
+                    (8.5, 9.5)
+                } else {
+                    crisp(&[(11.5, 2.5), (13.5, 4.5), (11.5, 6.5)]);
+                    (13.5, 8.5)
+                };
+                crisp(&[&[(2.5, 7.5)][..], &arc(4.5, 6.5, 2.0, 180.0, 270.0), &[(end, 4.5)]].concat());
+                crisp(&[&[(13.5, low)][..], &arc(11.5, 9.5, 2.0, 0.0, 90.0), &[(2.5, 11.5)]].concat());
+                crisp(&[(4.5, 9.5), (2.5, 11.5), (4.5, 13.5)]);
             }
             Icon::Volume | Icon::Mute => {
-                line(&[(11.0, 5.0), (6.0, 9.0), (2.0, 9.0), (2.0, 15.0), (6.0, 15.0), (11.0, 19.0), (11.0, 5.0)], stroke);
+                crisp(&[(7.5, 3.5), (7.5, 12.5), (4.5, 10.5), (1.5, 10.5), (1.5, 5.5), (4.5, 5.5), (7.5, 3.5)]);
                 if i == Icon::Volume {
-                    line(&[(15.5, 8.5), (16.8, 10.2), (17.2, 12.0), (16.8, 13.8), (15.5, 15.5)], stroke);
+                    crisp(&arc(8.05, 8.0, 2.8, -40.0, 40.0));
+                    crisp(&arc(8.13, 8.0, 6.0, -42.0, 42.0));
                 } else {
-                    line(&[(15.0, 9.0), (21.0, 15.0)], stroke);
-                    line(&[(21.0, 9.0), (15.0, 15.0)], stroke);
+                    crisp(&[(10.5, 6.5), (13.5, 9.5)]);
+                    crisp(&[(13.5, 6.5), (10.5, 9.5)]);
                 }
             }
             Icon::Note => {
-                let w = 2.0 * k;
+                let w = stroke;
                 line(&[(9.0, 18.0), (9.0, 5.0), (21.0, 3.0), (21.0, 16.0)], w);
                 let (x, y) = at(6.0, 18.0);
                 self.ring(x, y, 3.0 * k, c, 1.0, w);
@@ -434,26 +447,22 @@ impl<'a> Paint<'a> {
                 self.ring(x, y, 3.0 * k, c, 1.0, w);
             }
             Icon::Sliders => {
-                line(&[(4.0, 7.0), (14.0, 7.0)], stroke);
-                line(&[(18.0, 7.0), (20.0, 7.0)], stroke);
-                line(&[(4.0, 17.0), (6.0, 17.0)], stroke);
-                line(&[(10.0, 17.0), (20.0, 17.0)], stroke);
-                let (x, y) = at(16.0, 7.0);
-                self.ring(x, y, 2.0 * k, c, 1.0, stroke);
-                let (x, y) = at(8.0, 17.0);
-                self.ring(x, y, 2.0 * k, c, 1.0, stroke);
+                crisp(&[(1.5, 4.5), (7.5, 4.5)]);
+                crisp(&[(11.5, 4.5), (14.5, 4.5)]);
+                crisp(&[(1.5, 11.5), (4.5, 11.5)]);
+                crisp(&[(8.5, 11.5), (14.5, 11.5)]);
+                crisp(&arc(9.5, 4.5, 2.0, 0.0, 360.0));
+                crisp(&arc(6.5, 11.5, 2.0, 0.0, 360.0));
             }
-            Icon::Back => line(&[(15.0, 18.0), (9.0, 12.0), (15.0, 6.0)], 2.0 * k),
+            Icon::Back => crisp(&[(9.5, 4.5), (5.5, 8.5), (9.5, 12.5)]),
+            Icon::Plus => {
+                crisp(&[(8.5, 3.5), (8.5, 13.5)]);
+                crisp(&[(3.5, 8.5), (13.5, 8.5)]);
+            }
             Icon::Power => {
                 line(&[(12.0, 3.0), (12.0, 12.0)], stroke);
-                let arc: Vec<(f32, f32)> = (0..=12)
-                    .map(|s| {
-                        let a = (225.0 - s as f32 * 22.5).to_radians();
-                        // From the upper left, round through the bottom, to the upper right.
-                        (12.0 + 8.0 * a.cos(), 12.0 + 8.0 * a.sin())
-                    })
-                    .collect();
-                line(&arc, stroke);
+                // From the upper left, round through the bottom, to the upper right.
+                line(&arc(12.0, 12.0, 8.0, 225.0, -45.0), stroke);
             }
             Icon::Bars => {
                 // A 14-unit drawing in the design; scaled to match.
@@ -466,8 +475,8 @@ impl<'a> Paint<'a> {
         }
     }
 
-    /// A filled polygon with a hairline of the same colour, so small shapes keep their size.
-    fn shape(&self, pts: &[(f32, f32)], c: Rgb) {
+    /// A filled polygon with corners rounded by an outline `round` wide.
+    fn shape(&self, pts: &[(f32, f32)], c: Rgb, round: f32) {
         unsafe {
             let Ok(path) = self.g.d2d.CreatePathGeometry() else { return };
             let Ok(sink) = path.Open() else { return };
@@ -479,7 +488,7 @@ impl<'a> Paint<'a> {
             if sink.Close().is_ok() {
                 let brush = self.color(c, 1.0);
                 self.rt.FillGeometry(&path, brush, None);
-                self.rt.DrawGeometry(&path, brush, 0.6, &self.g.round);
+                self.rt.DrawGeometry(&path, brush, round, &self.g.round);
             }
         }
     }

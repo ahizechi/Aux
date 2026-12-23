@@ -73,7 +73,7 @@ pub fn send(json: String) {
     });
 }
 
-/// The page has loaded: send irst (its start-up message, which the rest depend on), then
+/// The page has loaded: send `first` (its start-up message, which the rest depend on), then
 /// what was held.
 pub fn set_ready(first: String) {
     ENGINE.with(|e| {
@@ -272,6 +272,7 @@ fn setup(env: &ICoreWebView2Environment, controller: ICoreWebView2Controller) ->
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                     || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                     || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
                 {
                     post("{\"t\":\"engineCrashed\"}".to_string());
                 }
