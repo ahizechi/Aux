@@ -4,6 +4,8 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 
 - A **+** beside the speaker when Spotify plays a song that isn't in your playlist after it ends: click it to add
