@@ -46,6 +46,15 @@ blocks every other host, so nothing reaches the real Spotify and nothing plays. 
 Chromium. The flyout is driven the way a screen reader drives it, through its accessibility object
 (`lib/driver.ps1`).
 
+The test copies run on a Windows desktop of their own that is never shown, so nothing appears on screen and the
+focus stays where it is; after each test the suite checks that no test window reached your desktop. That desktop
+has a stand-in taskbar (a `Shell_TrayWnd` window with buttons, a notification area and Windows 11's full-width
+content layer) for the taskbar player's tests: where it sits, clicks, dragging, restarts, the taskbar's content
+coming in front of it, being taken out of the taskbar, Explorer making the taskbar again, and its Quit menu. The
+updater's tests run a copy as the installed one and update it from a local folder standing in for GitHub, with a
+release signed by a key made for the test. The fake Spotify can also carry on with songs of its own after a playlist
+ends, for the tests of the player's plus button.
+
 ```powershell
 cd app
 cargo build
@@ -55,12 +64,13 @@ npm test
 ```
 
 They need Node 22 or later, OpenSSL (Git for Windows has it) and Playwright's Chromium build 1243, which
-`npx playwright-core install chromium` downloads if it is missing. A run takes about a minute; the flyout and
-the taskbar widget of the test copy appear on screen while it runs. Set `AUX_E2E_VERBOSE=1` to see the app's
-log.
+`npx playwright-core install chromium` downloads if it is missing. A run takes about 50 seconds: `run.mjs` runs the updater's
+tests, which mostly wait for the first background check (30 s after start), at the same time as the
+others, each group as its own test profile. `npm test -- tests/widget.test.mjs` runs just the files named. Set `AUX_E2E_VERBOSE=1` to see the app's log, and
+`AUX_E2E_EXE` to run the tests on another build of Aux.
 
-They don't cover the taskbar widget, the media keys or the updater, and the stand-in can't show how the real
-Spotify behaves; `--update-test` covers the updater by hand.
+They don't cover the media keys (Windows sends key presses only to the desktop on screen) or how Explorer's real
+taskbar and the real Spotify behave: the taskbar and Spotify are stand-ins.
 
 ## How it works
 

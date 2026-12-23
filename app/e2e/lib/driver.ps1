@@ -1,27 +1,101 @@
-# Drives a running Aux for the e2e tests, the way a screen reader does: it reads the flyout's
-# Microsoft Active Accessibility object (names, roles, states and values of every drawn control)
-# and presses controls with their default action. Keys and the wheel go to the flyout as window
-# messages. One command per line on stdin; one JSON line back on stdout.
-#   attach PID | show | hide | tree | press ID | focus ID | key VK | wheel NOTCHES | quit
+# e2e: the driver the tests use to run and read the real Aux.
+#
+# Everything the tests start runs on a desktop of its own (CreateDesktop), which is never shown:
+# the flyout can't appear on the user's screen or take the focus from what they are doing, and
+# the test copies never touch the real taskbar. That desktop has a stand-in taskbar (a window of
+# Explorer's class Shell_TrayWnd with buttons, a notification area and the full-width content
+# layer of Windows 11) for the widget tests, made and changed on request.
+#
+# The flyout is read the way a screen reader does: its Microsoft Active Accessibility object
+# (names, roles, states and values of every drawn control), with controls pressed by their
+# default action. Keys, the wheel and the widget's mouse input go to the windows as messages.
+#
+# One command per line on stdin; one JSON line back on stdout. Lines with "log" (a test copy's
+# stderr) or "exit" (a test copy ended) can come at any time.
+#   launch EXE<TAB>ARGS<TAB>K=V... | kill PID | mains | attach PID | show | hide | tree | press ID
+#   focus ID | key VK | wheel NOTCHES | quit | credread|credwrite|creddelete TARGET [VALUE]
+#   taskbar | notaskbar | taskbar-restart | band PID | cover | detach PID | drag PID DX
+#   click PID AT | rclick PID | menu-pick | fileversion PATH | screen
 $ErrorActionPreference = 'Stop'
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Accessibility;
+using Microsoft.Win32.SafeHandles;
 
 public static class AuxDriver {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateDesktopW(string name, IntPtr dev, IntPtr mode, uint flags, uint access, IntPtr sa);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetThreadDesktop(IntPtr desk);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr SetParent(IntPtr h, IntPtr parent);
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref POINT p);
+    [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr parent, POINT p, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessageW(string name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateWindowExW(uint ex, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassExW(ref WNDCLASSEX c);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProcW(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern int GetMessageW(out MSG m, IntPtr h, uint min, uint max);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG m);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG m);
+    [DllImport("user32.dll")] static extern bool PostThreadMessageW(uint tid, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuStringW(IntPtr menu, uint item, StringBuilder text, int max, uint flags);
     [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object o);
     [DllImport("oleacc.dll")] static extern int AccessibleChildren(IAccessible parent, int start, int count, [Out] object[] children, out int obtained);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CreatePipe(out IntPtr read, out IntPtr write, ref SECURITY_ATTRIBUTES sa, uint size);
+    [DllImport("kernel32.dll")] static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
+
     struct RECT { public int L, T, R, B; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct GUITHREADINFO { public int size, flags; public IntPtr active, focus, capture, menuOwner, moveSize, caret; public RECT caretRect; }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+    struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
+    struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y, priv; }
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    delegate IntPtr WndProc(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WNDCLASSEX {
+        public uint cbSize, style; public WndProc lpfnWndProc; public int cbClsExtra, cbWndExtra;
+        public IntPtr hInstance, hIcon, hCursor, hbrBackground; public string lpszMenuName, lpszClassName; public IntPtr hIconSm;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int cb; public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public uint dwProcessId, dwThreadId; }
+    struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public bool bInheritHandle; }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct CREDENTIAL {
         public uint Flags, Type; public string TargetName, Comment; public long LastWritten;
@@ -33,17 +107,76 @@ public static class AuxDriver {
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CredDeleteW(string target, uint type, uint flags);
     [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
 
-    const uint WM_APP = 0x8000, WM_SHOW = WM_APP + 4, WM_QUIT_APP = WM_APP + 7, WM_ACCESS_FOCUS = WM_APP + 10;
-    const uint WM_CLOSE = 0x0010, WM_KEYDOWN = 0x0100, WM_MOUSEWHEEL = 0x020A, OBJID_CLIENT = 0xFFFFFFFC;
-    static IntPtr main, panel;
+    const uint WM_APP = 0x8000, WM_SHOW = WM_APP + 4, WM_MEDIAKEY = WM_APP + 5, WM_QUIT_APP = WM_APP + 7, WM_ACCESS_FOCUS = WM_APP + 10, WM_RUN = WM_APP + 99;
+    const uint WM_CLOSE = 0x0010, WM_KEYDOWN = 0x0100, WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
+    const uint WM_RBUTTONUP = 0x0205, WM_MOUSEWHEEL = 0x020A, MN_GETHMENU = 0x01E1, OBJID_CLIENT = 0xFFFFFFFC;
+    const uint WS_POPUP = 0x80000000, WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_CLIPSIBLINGS = 0x04000000;
+    const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10;
+    const int TASKBAR_H = 48, NOTIFY_W = 260, BUTTON_W = 44, BUTTONS = 6;
+
+    static IntPtr desk, main, panel;
+    static readonly object outLock = new object();
+    static readonly BlockingCollection<string> inbox = new BlockingCollection<string>();
+    static Thread worker;
+    // Test copies started here, and every Aux seen on the test desktop (an updated copy, say).
+    static readonly Dictionary<uint, IntPtr> started = new Dictionary<uint, IntPtr>();
+    static readonly HashSet<uint> known = new HashSet<uint>();
+
+    // ---- Start-up and output ------------------------------------------------------------------
+
+    public static void Emit(string json) { lock (outLock) { Console.Out.WriteLine(json); Console.Out.Flush(); } }
+
+    /// Makes the test desktop and the thread that works on it. The driver's own stdin and stdout
+    /// aren't handed down to the test copies, so they end when the driver does.
+    public static void Start() {
+        foreach (int i in new[] { -10, -11, -12 }) SetHandleInformation(GetStdHandle(i), 1, 0);
+        string name = "aux-e2e-" + Process.GetCurrentProcess().Id;
+        desk = CreateDesktopW(name, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero); // GENERIC_ALL
+        if (desk == IntPtr.Zero) throw new Exception("CreateDesktop failed: " + Marshal.GetLastWin32Error());
+        deskName = name;
+        worker = new Thread(Work) { IsBackground = true };
+        worker.SetApartmentState(ApartmentState.MTA);
+        worker.Start();
+    }
+    static string deskName;
+
+    // The driver's threads see pixels as Aux does (per-monitor DPI aware), not scaled ones.
+    static readonly IntPtr PER_MONITOR_AWARE_V2 = (IntPtr)(-4);
+
+    static void Work() {
+        SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2);
+        if (!SetThreadDesktop(desk)) { Emit("{\"error\":\"SetThreadDesktop failed: " + Marshal.GetLastWin32Error() + "\"}"); return; }
+        Emit("{\"ready\":true,\"desktop\":" + Q(deskName) + "}");
+        foreach (string line in inbox.GetConsumingEnumerable()) {
+            string output;
+            try { output = Run(line); }
+            catch (Exception e) { output = "{\"error\":" + Q((e.InnerException ?? e).Message) + "}"; }
+            Emit(output);
+        }
+    }
+
+    /// One line from the tests. `screen` looks at the user's own desktop, so it is answered from
+    /// this (the first) thread, which stays there; the rest go to the test desktop's thread.
+    public static void Feed(string line) {
+        if (line.Trim() == "screen") { Emit(Screen()); return; }
+        inbox.Add(line);
+    }
+
+    public static void Finish() {
+        inbox.CompleteAdding();
+        worker.Join(5000);
+        lock (started) foreach (var p in started.Values) TerminateProcess(p, 1);
+    }
+
+    // ---- Helpers ------------------------------------------------------------------------------
+
+    static uint Pid(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
 
     static IntPtr Find(string cls, uint pid) {
         IntPtr h = IntPtr.Zero;
         while (true) {
             h = FindWindowExW(IntPtr.Zero, h, cls, null);
-            if (h == IntPtr.Zero) return h;
-            uint p; GetWindowThreadProcessId(h, out p);
-            if (p == pid) return h;
+            if (h == IntPtr.Zero || Pid(h) == pid) return h;
         }
     }
 
@@ -58,7 +191,15 @@ public static class AuxDriver {
         return b.Append('"').ToString();
     }
 
+    static string B(bool v) { return v ? "true" : "false"; }
     static string Try(Func<string> f) { try { return f(); } catch { return null; } }
+    static IntPtr L(int x, int y) { return (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF)); }
+
+    static IntPtr Send(IntPtr h, uint m, IntPtr w, IntPtr l) {
+        IntPtr r;
+        if (SendMessageTimeoutW(h, m, w, l, 2, 5000, out r) == IntPtr.Zero) throw new Exception("the window didn't answer message 0x" + m.ToString("x")); // SMTO_ABORTIFHUNG
+        return r;
+    }
 
     static IAccessible Root() {
         Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
@@ -73,21 +214,278 @@ public static class AuxDriver {
         return IsWindowVisible(panel) == want;
     }
 
+    // ---- Test copies --------------------------------------------------------------------------
+
+    /// Starts EXE on the test desktop with the driver's environment (less any AUX_ variable)
+    /// and the given K=V pairs. Its stderr comes back as "log" lines and its end as "exit".
+    static string Launch(string[] f) {
+        string exe = f[1], args = f.Length > 2 ? f[2] : "";
+        var env = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) {
+            string k = (string)e.Key;
+            if (!k.StartsWith("AUX_", StringComparison.OrdinalIgnoreCase)) env[k] = (string)e.Value;
+        }
+        for (int i = 3; i < f.Length; i++) { int eq = f[i].IndexOf('='); if (eq > 0) env[f[i].Substring(0, eq)] = f[i].Substring(eq + 1); }
+        var block = new StringBuilder();
+        foreach (var kv in env) block.Append(kv.Key).Append('=').Append(kv.Value).Append('\0');
+        block.Append('\0');
+
+        var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = true };
+        IntPtr read, write;
+        if (!CreatePipe(out read, out write, ref sa, 0)) throw new Exception("CreatePipe failed");
+        SetHandleInformation(read, 1, 0);
+        var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)), lpDesktop = "WinSta0\\" + deskName, dwFlags = 0x100, hStdError = write };
+        PROCESS_INFORMATION pi;
+        IntPtr envp = Marshal.StringToHGlobalUni(block.ToString());
+        bool ok;
+        try {
+            ok = CreateProcessW(null, new StringBuilder("\"" + exe + "\" " + args), IntPtr.Zero, IntPtr.Zero, true,
+                0x400 | 0x08000000, envp, null, ref si, out pi); // CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
+        } finally { Marshal.FreeHGlobal(envp); CloseHandle(write); }
+        if (!ok) { CloseHandle(read); throw new Exception("couldn't start " + exe + " (" + Marshal.GetLastWin32Error() + ")"); }
+        CloseHandle(pi.hThread);
+        uint pid = pi.dwProcessId;
+        IntPtr proc = pi.hProcess;
+        lock (started) { started[pid] = proc; known.Add(pid); }
+        var reader = new StreamReader(new FileStream(new SafeFileHandle(read, true), FileAccess.Read, 4096, false), new UTF8Encoding(false));
+        new Thread(() => {
+            try { string l; while ((l = reader.ReadLine()) != null) Emit("{\"log\":" + pid + ",\"line\":" + Q(l) + "}"); } catch { }
+        }) { IsBackground = true }.Start();
+        new Thread(() => {
+            WaitForSingleObject(proc, 0xFFFFFFFF);
+            uint code; GetExitCodeProcess(proc, out code);
+            lock (started) started.Remove(pid);
+            CloseHandle(proc);
+            Emit("{\"exit\":" + pid + ",\"code\":" + code + "}");
+        }) { IsBackground = true }.Start();
+        return "{\"pid\":" + pid + "}";
+    }
+
+    /// The process ids of every Aux on the test desktop.
+    static string Mains() {
+        var b = new StringBuilder("{\"pids\":[");
+        IntPtr h = IntPtr.Zero; bool first = true;
+        while ((h = FindWindowExW(IntPtr.Zero, h, "AuxMain", null)) != IntPtr.Zero) {
+            uint p = Pid(h);
+            lock (started) known.Add(p);
+            b.Append(first ? "" : ",").Append(p); first = false;
+        }
+        return b.Append("]}").ToString();
+    }
+
+    /// What the user's own desktop shows of the tests: whether a test copy has the focus, and
+    /// how many of its windows are visible there. Both are 0 unless a test copy got out.
+    static string Screen() {
+        HashSet<uint> ours;
+        lock (started) ours = new HashSet<uint>(known);
+        uint fg = Pid(GetForegroundWindow());
+        int shown = 0;
+        EnumWindows((h, l) => { if (IsWindowVisible(h) && ours.Contains(Pid(h))) shown++; return true; }, IntPtr.Zero);
+        return "{\"focus\":" + B(ours.Contains(fg)) + ",\"windows\":" + shown + "}";
+    }
+
+    // ---- The stand-in taskbar -----------------------------------------------------------------
+
+    // Its windows belong to a thread of their own that keeps answering messages: Aux asks the
+    // taskbar for its UI Automation tree from another thread at any time.
+    static Thread shell;
+    static uint shellTid;
+    static readonly ConcurrentQueue<Action> jobs = new ConcurrentQueue<Action>();
+    static readonly WndProc defProc = (h, m, w, l) => DefWindowProcW(h, m, w, l);
+    static IntPtr tray, layer, notify;
+    static readonly List<IntPtr> buttons = new List<IntPtr>();
+
+    static T OnShell<T>(Func<T> f) {
+        if (shell == null) {
+            var ready = new ManualResetEventSlim();
+            shell = new Thread(() => {
+                SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2);
+                SetThreadDesktop(desk);
+                shellTid = GetCurrentThreadId();
+                IntPtr inst = GetModuleHandleW(null);
+                foreach (string cls in new[] { "Shell_TrayWnd", "TrayNotifyWnd", "Windows.UI.Composition.DesktopWindowContentBridge" }) {
+                    var c = new WNDCLASSEX { cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEX)), lpfnWndProc = defProc, hInstance = inst, lpszClassName = cls };
+                    RegisterClassExW(ref c);
+                }
+                MSG m;
+                GetMessageW(out m, IntPtr.Zero, 0, 0); // the first call makes the queue: a poke ends it
+                ready.Set();
+                do {
+                    if (m.hwnd == IntPtr.Zero && m.message == WM_RUN) { Action a; while (jobs.TryDequeue(out a)) a(); continue; }
+                    TranslateMessage(ref m); DispatchMessageW(ref m);
+                } while (GetMessageW(out m, IntPtr.Zero, 0, 0) > 0);
+            }) { IsBackground = true };
+            shell.SetApartmentState(ApartmentState.MTA);
+            shell.Start();
+            // The thread has no queue until its first GetMessage; poke it until it answers.
+            while (!ready.IsSet) { Thread.Sleep(10); PostThreadMessageW(shellTid, 0, IntPtr.Zero, IntPtr.Zero); }
+        }
+        T r = default(T); Exception err = null;
+        var done = new ManualResetEventSlim();
+        jobs.Enqueue(() => { try { r = f(); } catch (Exception e) { err = e; } done.Set(); });
+        PostThreadMessageW(shellTid, WM_RUN, IntPtr.Zero, IntPtr.Zero);
+        if (!done.Wait(10000)) throw new Exception("the stand-in taskbar didn't answer");
+        if (err != null) throw err;
+        return r;
+    }
+
+    /// A taskbar along the bottom of the screen, as on Windows 11: the full-width content layer
+    /// at the back, a row of buttons in the middle and the notification area on the right.
+    static IntPtr MakeTaskbar() {
+        IntPtr inst = GetModuleHandleW(null);
+        int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+        IntPtr t = CreateWindowExW(0x80, "Shell_TrayWnd", "", WS_POPUP | WS_VISIBLE, 0, h - TASKBAR_H, w, TASKBAR_H, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero); // WS_EX_TOOLWINDOW
+        if (t == IntPtr.Zero) throw new Exception("couldn't make the stand-in taskbar (" + Marshal.GetLastWin32Error() + ")");
+        layer = CreateWindowExW(0, "Windows.UI.Composition.DesktopWindowContentBridge", "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, w, TASKBAR_H, t, IntPtr.Zero, inst, IntPtr.Zero);
+        buttons.Clear();
+        int x0 = w / 2 - BUTTONS * BUTTON_W / 2;
+        for (int i = 0; i < BUTTONS; i++)
+            buttons.Add(CreateWindowExW(0, "BUTTON", "App " + (i + 1), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, x0 + i * BUTTON_W, 0, BUTTON_W, TASKBAR_H, t, IntPtr.Zero, inst, IntPtr.Zero));
+        notify = CreateWindowExW(0, "TrayNotifyWnd", "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, w - NOTIFY_W, 0, NOTIFY_W, TASKBAR_H, t, IntPtr.Zero, inst, IntPtr.Zero);
+        SetWindowPos(layer, (IntPtr)1, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // HWND_BOTTOM
+        return t;
+    }
+
+    static string Span(IntPtr h) {
+        RECT r; GetWindowRect(h, out r);
+        var a = new POINT(r.L, r.T); ScreenToClient(tray, ref a);
+        return "[" + a.X + "," + (a.X + r.R - r.L) + "]";
+    }
+
+    /// The taskbar's layout, in its own pixels: its width, its buttons and its notification area.
+    static string TaskbarInfo() {
+        var b = new StringBuilder("{\"width\":" + GetSystemMetrics(0) + ",\"buttons\":[");
+        for (int i = 0; i < buttons.Count; i++) b.Append(i > 0 ? "," : "").Append(Span(buttons[i]));
+        return b.Append("],\"notify\":" + Span(notify) + "}").ToString();
+    }
+
+    static IntPtr Band(uint pid) {
+        if (tray != IntPtr.Zero && IsWindow(tray)) {
+            IntPtr c = IntPtr.Zero;
+            while ((c = FindWindowExW(tray, c, "AuxBand", null)) != IntPtr.Zero) if (Pid(c) == pid) return c;
+        }
+        return Find("AuxBand", pid);
+    }
+
+    static IntPtr MustBand(uint pid) {
+        IntPtr b = Band(pid);
+        if (b == IntPtr.Zero) throw new Exception("Aux " + pid + " has no widget");
+        return b;
+    }
+
+    /// Where the widget is and whether the pointer can reach it: `top` is whether it is the
+    /// taskbar's front window at its own centre, `hits` how many of 16 points across its chip
+    /// find it (a fully transparent pixel passes the click to the window beneath).
+    static string BandInfo(uint pid) {
+        IntPtr b = Band(pid);
+        if (b == IntPtr.Zero) return "{\"found\":false}";
+        RECT r; GetWindowRect(b, out r);
+        bool inTaskbar = tray != IntPtr.Zero && GetParent(b) == tray;
+        bool visible = IsWindowVisible(b);
+        var s = new StringBuilder("{\"found\":true,\"inTaskbar\":" + B(inTaskbar) + ",\"visible\":" + B(visible) +
+            ",\"screen\":[" + r.L + "," + r.T + "," + r.R + "," + r.B + "]");
+        if (inTaskbar) {
+            var a = new POINT(r.L, r.T); ScreenToClient(tray, ref a);
+            var mid = new POINT(a.X + (r.R - r.L) / 2, a.Y + (r.B - r.T) / 2);
+            bool top = ChildWindowFromPointEx(tray, mid, 1) == b; // CWP_SKIPINVISIBLE
+            // Across the chip: the 4-unit margin on each side (room for the drag shadow) is
+            // see-through, and clicks there go to the taskbar.
+            int inset = (int)Math.Ceiling(4 * GetDpiForWindow(b) / 96.0) + 1, hits = 0;
+            for (int i = 0; i < 16; i++) {
+                int x = r.L + inset + (r.R - r.L - 2 * inset - 1) * i / 15;
+                if (Pid(WindowFromPoint(new POINT(x, (r.T + r.B) / 2))) == pid) hits++;
+            }
+            s.Append(",\"left\":" + a.X + ",\"right\":" + (a.X + r.R - r.L) + ",\"top\":" + B(top) + ",\"hits\":" + hits);
+        }
+        return s.Append("}").ToString();
+    }
+
+    /// Presses the widget in its middle and drags it `dx` pixels, a step at a time, the way the
+    /// mouse would (each move in the widget's coordinates as it moves). `path` is its left edge in
+    /// the taskbar after each step, while still held, and `held` whether it had the mouse to the
+    /// end (without it, a real pointer that outruns the widget would drop it).
+    static string Drag(uint pid, int dx) {
+        IntPtr b = MustBand(pid);
+        RECT r; GetWindowRect(b, out r);
+        int y = (r.B - r.T) / 2, startX = (r.L + r.R) / 2;
+        Send(b, WM_MOUSEMOVE, IntPtr.Zero, L(startX - r.L, y));
+        Send(b, WM_LBUTTONDOWN, (IntPtr)1, L(startX - r.L, y));
+        int x = 0;
+        var path = new StringBuilder();
+        for (int k = 1; k <= 24; k++) {
+            GetWindowRect(b, out r);
+            x = startX + dx * k / 24 - r.L;
+            Send(b, WM_MOUSEMOVE, (IntPtr)1, L(x, y));
+            GetWindowRect(b, out r);
+            var a = new POINT(r.L, r.T); ScreenToClient(tray, ref a);
+            path.Append(k > 1 ? "," : "").Append(a.X);
+        }
+        uint owner;
+        var gui = new GUITHREADINFO(); gui.size = Marshal.SizeOf(typeof(GUITHREADINFO));
+        bool held = GetGUIThreadInfo(GetWindowThreadProcessId(b, out owner), ref gui) && gui.capture == b;
+        GetWindowRect(b, out r);
+        Send(b, WM_LBUTTONUP, IntPtr.Zero, L(startX + dx - r.L, y));
+        string info = BandInfo(pid);
+        return info.Substring(0, info.Length - 1) + ",\"held\":" + B(held) + ",\"path\":[" + path + "]}";
+    }
+
+    /// Clicks the widget `at` layout units from its left edge, or from its right edge when negative.
+    static string Click(uint pid, double at) {
+        IntPtr b = MustBand(pid);
+        RECT r; GetWindowRect(b, out r);
+        double scale = GetDpiForWindow(b) / 96.0;
+        int x = (int)Math.Round(at >= 0 ? at * scale : (r.R - r.L) + at * scale), y = (r.B - r.T) / 2;
+        Send(b, WM_MOUSEMOVE, IntPtr.Zero, L(x, y));
+        Send(b, WM_LBUTTONDOWN, (IntPtr)1, L(x, y));
+        Send(b, WM_LBUTTONUP, IntPtr.Zero, L(x, y));
+        return "{\"ok\":true}";
+    }
+
+    /// Right-clicks the widget and reads the menu it opens.
+    static string RightClick(uint pid) {
+        IntPtr b = MustBand(pid);
+        RECT r; GetWindowRect(b, out r);
+        PostMessageW(b, WM_RBUTTONUP, IntPtr.Zero, L((r.R - r.L) / 2, (r.B - r.T) / 2));
+        for (int t = 0; t < 3000; t += 50) {
+            IntPtr m = Find("#32768", pid);
+            if (m != IntPtr.Zero && IsWindowVisible(m)) {
+                IntPtr menu = Send(m, MN_GETHMENU, IntPtr.Zero, IntPtr.Zero);
+                var s = new StringBuilder("{\"items\":[");
+                int n = GetMenuItemCount(menu);
+                for (int i = 0; i < n; i++) {
+                    var text = new StringBuilder(128);
+                    GetMenuStringW(menu, (uint)i, text, 128, 0x400); // MF_BYPOSITION
+                    s.Append(i > 0 ? "," : "").Append(Q(text.ToString()));
+                }
+                return s.Append("]}").ToString();
+            }
+            Thread.Sleep(50);
+        }
+        return "{\"items\":null}";
+    }
+
+    // ---- Commands -----------------------------------------------------------------------------
+
     public static string Run(string line) {
-        string[] a = line.Trim().Split(new[] { ' ' }, 2);
+        line = line.Trim();
+        if (line.StartsWith("launch\t")) return Launch(line.Split('\t'));
+        string[] a = line.Split(new[] { ' ' }, 2);
         string cmd = a[0], arg = a.Length > 1 ? a[1] : "";
+        string[] args = arg.Split(' ');
         switch (cmd) {
+            case "kill": { IntPtr p; lock (started) started.TryGetValue(uint.Parse(arg), out p); if (p != IntPtr.Zero) TerminateProcess(p, 1); return "{\"ok\":true}"; }
+            case "mains": return Mains();
             case "attach": {
                 uint pid = uint.Parse(arg);
                 main = Find("AuxMain", pid); panel = Find("AuxPanel", pid);
-                return "{\"main\":" + (main != IntPtr.Zero ? "true" : "false") + ",\"panel\":" + (panel != IntPtr.Zero ? "true" : "false") + "}";
+                return "{\"main\":" + B(main != IntPtr.Zero) + ",\"panel\":" + B(panel != IntPtr.Zero) + "}";
             }
             case "show":
                 if (!IsWindowVisible(panel)) PostMessageW(main, WM_SHOW, IntPtr.Zero, IntPtr.Zero);
-                return "{\"visible\":" + (WaitVisible(true, 3000) ? "true" : "false") + "}";
+                return "{\"visible\":" + B(WaitVisible(true, 3000)) + "}";
             case "hide":
                 PostMessageW(panel, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                return "{\"visible\":" + (WaitVisible(false, 3000) ? "false" : "true") + "}";
+                return "{\"visible\":" + B(!WaitVisible(false, 3000)) + "}";
             case "tree": {
                 if (!IsWindowVisible(panel)) return "{\"visible\":false}";
                 IAccessible root = Root();
@@ -114,9 +512,12 @@ public static class AuxDriver {
                 RECT r; GetWindowRect(panel, out r);
                 int x = (r.L + r.R) / 2, y = r.T + (r.B - r.T) / 3;
                 int delta = Math.Max(-273, Math.Min(273, int.Parse(arg))) * 120; // a 16-bit field
-                SendMessageW(panel, WM_MOUSEWHEEL, (IntPtr)((delta & 0xFFFF) << 16), (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF)));
+                SendMessageW(panel, WM_MOUSEWHEEL, (IntPtr)((delta & 0xFFFF) << 16), L(x, y));
                 return "{\"ok\":true}";
             }
+            // What Aux's keyboard hook posts for a media key (the hook itself needs a real key press).
+            case "mediakey": PostMessageW(main, WM_MEDIAKEY, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
+            case "quit": PostMessageW(main, WM_QUIT_APP, IntPtr.Zero, IntPtr.Zero); return "{\"ok\":true}";
             // The test profile's sign-in in Credential Manager (generic credential, UTF-16 blob).
             case "credread": {
                 IntPtr p;
@@ -134,18 +535,44 @@ public static class AuxDriver {
                 var c = new CREDENTIAL { Type = 1, TargetName = tv[0], CredentialBlobSize = (uint)blob.Length, CredentialBlob = mem, Persist = 2, UserName = "Spotify" };
                 bool ok = CredWriteW(ref c, 0);
                 Marshal.FreeHGlobal(mem);
-                return "{\"ok\":" + (ok ? "true" : "false") + "}";
+                return "{\"ok\":" + B(ok) + "}";
             }
             case "creddelete": CredDeleteW(arg, 1, 0); return "{\"ok\":true}";
-            case "quit": PostMessageW(main, WM_QUIT_APP, IntPtr.Zero, IntPtr.Zero); return "{\"ok\":true}";
+            case "taskbar": return OnShell(() => { if (tray != IntPtr.Zero) DestroyWindow(tray); tray = MakeTaskbar(); return TaskbarInfo(); });
+            case "notaskbar": return OnShell(() => { if (tray != IntPtr.Zero) DestroyWindow(tray); tray = IntPtr.Zero; return "{\"ok\":true}"; });
+            // Explorer restarting: the taskbar (and every window in it) goes, a new one is made,
+            // and programs are told with the TaskbarCreated message.
+            case "taskbar-restart": {
+                string info = OnShell(() => { DestroyWindow(tray); tray = MakeTaskbar(); return TaskbarInfo(); });
+                uint created = RegisterWindowMessageW("TaskbarCreated");
+                IntPtr h = IntPtr.Zero;
+                while ((h = FindWindowExW(IntPtr.Zero, h, null, null)) != IntPtr.Zero) PostMessageW(h, created, IntPtr.Zero, IntPtr.Zero);
+                return info;
+            }
+            // The taskbar's content layer comes to the front, over the widget.
+            case "cover": OnShell(() => SetWindowPos(layer, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)); return "{\"ok\":true}";
+            case "detach": SetParent(MustBand(uint.Parse(arg)), IntPtr.Zero); return "{\"ok\":true}";
+            case "band": return BandInfo(uint.Parse(arg));
+            case "drag": return Drag(uint.Parse(args[0]), int.Parse(args[1]));
+            case "click": return Click(uint.Parse(args[0]), double.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture));
+            case "rclick": return RightClick(uint.Parse(arg));
+            // Picks the open menu's first item with the keyboard.
+            case "menu-pick": {
+                IntPtr h = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32768", null);
+                if (h == IntPtr.Zero) throw new Exception("no menu is open");
+                PostMessageW(h, WM_KEYDOWN, (IntPtr)0x28, IntPtr.Zero); // Down
+                PostMessageW(h, WM_KEYDOWN, (IntPtr)0x0D, IntPtr.Zero); // Enter
+                return "{\"ok\":true}";
+            }
+            case "fileversion": {
+                var v = FileVersionInfo.GetVersionInfo(arg);
+                return "{\"version\":" + Q(v.FileMajorPart + "." + v.FileMinorPart + "." + v.FileBuildPart) + "}";
+            }
         }
         throw new Exception("unknown command " + cmd);
     }
 }
 '@
-[Console]::Out.WriteLine('{"ready":true}')
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-    try { $out = [AuxDriver]::Run($line) }
-    catch { $msg = $_.Exception.InnerException; if (-not $msg) { $msg = $_.Exception }; $out = '{"error":' + (ConvertTo-Json ([string]$msg.Message) -Compress) + '}' }
-    [Console]::Out.WriteLine($out)
-}
+[AuxDriver]::Start()
+while ($null -ne ($line = [Console]::In.ReadLine())) { [AuxDriver]::Feed($line) }
+[AuxDriver]::Finish()

@@ -1,6 +1,7 @@
 // Starts the real Aux (the debug build, through its normal entry point) as a separate user
 // profile beside any installed copy, drives it through driver.ps1, and cleans up what the test
 // profile wrote. Spotify is the fake from fake-spotify.mjs, reached through Chromium's host rules.
+// Test copies run on the driver's own desktop, never shown: they can't take the user's focus.
 
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -11,8 +12,12 @@ import { chromiumRules } from './fake-spotify.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 export const APP_DIR = resolve(HERE, '..', '..');
-export const EXE = join(APP_DIR, 'target', 'debug', 'auxplayer.exe');
-export const PROFILE = 'e2e';
+/// The debug build, or another one named by AUX_E2E_EXE (to try the tests on an older version, say).
+export const EXE = process.env.AUX_E2E_EXE || join(APP_DIR, 'target', 'debug', 'auxplayer.exe');
+/// The Aux profile the test copies use: their own settings, sign-in, Startup entry and
+/// single-copy lock. run.mjs gives each group of tests it runs at the same time its own.
+export const PROFILE = process.env.AUX_E2E_PROFILE || 'e2e';
+if (!/^[A-Za-z0-9]+$/.test(PROFILE)) throw new Error(`AUX_E2E_PROFILE must be letters and digits, not "${PROFILE}"`);
 export const REG_KEY = `HKCU\\Software\\Aux-${PROFILE}`;
 export const CREDENTIAL = `Aux/SpotifyRefreshToken-${PROFILE}`;
 export const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
@@ -22,7 +27,8 @@ export const CLIENT_ID = '0123456789abcdef0123456789abcdef';
 /// The flyout's fixed control ids (panel.rs, Act::child_id), for controls that share a name:
 /// the player's Play and a playlist's Play, the volume button and its slider.
 export const ID = { toggle: 4, prev: 5, next: 6, shuffle: 7, repeat: 8, seek: 9, volume: 10, mute: 11, volumeMenu: 12,
-  back: 13, playAll: 14, shuffleAll: 15, settings: 16, bandText: 17, startup: 18, mediaKeys: 19, signOut: 20 };
+  back: 13, playAll: 14, shuffleAll: 15, settings: 16, bandText: 17, startup: 18, mediaKeys: 19, signOut: 20,
+  checkUpdates: 21, addSong: 23 };
 
 // MSAA roles and states the tests read.
 export const ROLE = { button: 43, check: 44, radio: 45, slider: 51 };
@@ -43,26 +49,69 @@ export async function until(probe, what, { timeout = 15_000, every = 100 } = {})
   throw new Error(`Timed out after ${timeout} ms waiting for ${what}. Last seen: ${seen?.slice(0, 2000)}`);
 }
 
-/// The Win32 and accessibility driver, one per test file.
+/// The Win32 and accessibility driver, one per test file, with the desktop its test copies run on.
 export class Driver {
   static async start() {
     const d = new Driver();
     d.proc = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(HERE, 'driver.ps1')], { stdio: ['pipe', 'pipe', 'inherit'] });
-    d.lines = createInterface({ input: d.proc.stdout });
     d.waiting = [];
-    d.lines.on('line', l => d.waiting.shift()?.(l));
+    d.procs = new Map();
+    d.early = new Map(); // what a copy said before its launch was answered
+    createInterface({ input: d.proc.stdout }).on('line', l => d.receive(l));
     const first = await new Promise(r => d.waiting.push(r));
     if (!JSON.parse(first).ready) throw new Error('driver did not start: ' + first);
     return d;
+  }
+  receive(line) {
+    let msg = null;
+    try { msg = JSON.parse(line); } catch { /* an answer that isn't JSON fails in cmd() */ }
+    const pid = msg?.log ?? msg?.exit;
+    if (pid !== undefined) {
+      const p = this.procs.get(pid);
+      if (p) p.receive(msg); else this.early.set(pid, [...(this.early.get(pid) || []), msg]);
+      return;
+    }
+    this.waiting.shift()?.(line);
   }
   async cmd(line) {
     const answer = new Promise(r => this.waiting.push(r));
     this.proc.stdin.write(line + '\n');
     const out = JSON.parse(await answer);
-    if (out.error) throw new Error(`driver "${line}": ${out.error}`);
+    if (out.error) throw new Error(`driver "${line.split('\t')[0]}": ${out.error}`);
     return out;
   }
+  /// Starts `exe` on the test desktop with `env` added to this environment (less any AUX_ variable).
+  async run(exe, env = {}) {
+    if (Object.entries(env).some(([k, v]) => /[\t\n]/.test(k + v))) throw new Error('environment values may not hold tabs or line breaks');
+    const { pid } = await this.cmd(['launch', exe, '', ...Object.entries(env).map(([k, v]) => `${k}=${v}`)].join('\t'));
+    const p = new TestProcess(this, pid);
+    this.procs.set(pid, p);
+    for (const msg of this.early.get(pid) || []) p.receive(msg);
+    this.early.delete(pid);
+    return p;
+  }
   stop() { this.proc.stdin.end(); }
+}
+
+/// A program the driver started: its stderr lines, and its exit code once it has ended.
+class TestProcess {
+  constructor(driver, pid) {
+    this.driver = driver;
+    this.pid = pid;
+    this.exitCode = null;
+    this.lines = [];
+    this.exited = new Promise(r => { this.onExit = r; });
+  }
+  receive(msg) {
+    if ('line' in msg) {
+      this.lines.push(msg.line);
+      if (process.env.AUX_E2E_VERBOSE) console.error('  ' + msg.line);
+    } else {
+      this.exitCode = msg.code;
+      this.onExit(msg.code);
+    }
+  }
+  kill() { return this.driver.cmd('kill ' + this.pid); }
 }
 
 function reg(args) {
@@ -103,21 +152,16 @@ export async function launch({ driver, fake, signedIn = false, settings = {}, ex
     await driver.cmd(`credwrite ${CREDENTIAL} ${fake.issueRefresh()}`);
   }
   const args = `--host-resolver-rules="${chromiumRules(fake.port)}" --ignore-certificate-errors-spki-list=${fake.spkiHash}`;
-  // Any AUX_ variable present counts as set (AUX_AUTOPLAY="" still autoplays), so none is inherited.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^AUX_/i.test(k)));
-  const proc = spawn(exe, [], {
-    env: { ...env, ...extra, AUX_PROFILE: PROFILE, AUX_NO_BROWSER: '1', AUX_ARGS: args },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
+  const proc = await driver.run(exe, { ...extra, AUX_PROFILE: PROFILE, AUX_NO_BROWSER: '1', AUX_ARGS: args });
   const app = new App(proc, driver);
-  createInterface({ input: proc.stderr }).on('line', l => { app.log.push(l); if (process.env.AUX_E2E_VERBOSE) console.error('  ' + l); });
   await until(async () => proc.exitCode === null && (await driver.cmd('attach ' + proc.pid)).panel, 'Aux to open its windows (is another e2e copy running?)');
   return app;
 }
 
 export class App {
-  constructor(proc, driver) { this.proc = proc; this.driver = driver; this.log = []; }
+  constructor(proc, driver) { this.proc = proc; this.driver = driver; }
   get pid() { return this.proc.pid; }
+  get log() { return this.proc.lines; }
 
   /// Shows the flyout and returns what a screen reader sees: { name, status, controls }.
   async tree() {
@@ -147,6 +191,8 @@ export class App {
   }
   waitLog(re, opts) { return until(() => this.log.find(l => re.test(l)), `log line ${re}`, opts); }
   key(vk) { return this.driver.cmd('key ' + vk); }
+  /// The app's side of a media key (VK.playPause, say): what the keyboard hook posts to it.
+  mediaKey(vk) { return this.driver.cmd('mediakey ' + vk); }
   focus(id) { return this.driver.cmd('focus ' + id); }
   wheel(notches) { return this.driver.cmd('wheel ' + notches); }
   hide() { return this.driver.cmd('hide'); }
@@ -155,12 +201,24 @@ export class App {
   /// process, by PID) only if it does not exit.
   async stop() {
     if (this.proc.exitCode !== null) return;
-    const exited = new Promise(r => this.proc.once('exit', r));
     await this.driver.cmd('attach ' + this.proc.pid).catch(() => {});
     await this.driver.cmd('quit').catch(() => {});
-    const quit = await Promise.race([exited.then(() => true), sleep(10_000).then(() => false)]);
-    if (!quit) { this.proc.kill(); await exited; throw new Error('Aux did not quit within 10 s'); }
+    // A timer that stays set would keep the test file's process alive until it ran out.
+    let timer;
+    const quit = await Promise.race([this.proc.exited.then(() => true), new Promise(r => { timer = setTimeout(r, 10_000, false); })]);
+    clearTimeout(timer);
+    if (!quit) { await this.proc.kill(); await this.proc.exited; throw new Error('Aux did not quit within 10 s'); }
   }
+
+  // ---- The taskbar widget (in the driver's stand-in taskbar) ---------------------------------
+
+  /// Where the widget is: { found, inTaskbar, visible, left, right, top, hits } (see driver.ps1).
+  band() { return this.driver.cmd('band ' + this.pid); }
+  /// Waits until the widget is shown in the taskbar, and returns where.
+  placed(opts) { return until(async () => { const b = await this.band(); return b.inTaskbar && b.visible && b; }, 'the widget to show in the taskbar', opts); }
+  drag(dx) { return this.driver.cmd(`drag ${this.pid} ${dx}`); }
+  /// Clicks the widget `at` layout units from its left edge, or from its right edge when negative.
+  clickBand(at) { return this.driver.cmd(`click ${this.pid} ${at}`); }
 }
 
-export const VK = { tab: 9, enter: 13, escape: 27, end: 35, home: 36, left: 37, up: 38, right: 39, down: 40 };
+export const VK = { tab: 9, enter: 13, escape: 27, end: 35, home: 36, left: 37, up: 38, right: 39, down: 40, playPause: 0xB3 };

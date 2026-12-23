@@ -1,13 +1,16 @@
 // Per-file setup for the e2e tests: one driver, one fake Spotify and (when asked) one headless
-// Chromium, shared by the file's tests; a clean test profile before and after each test.
+// Chromium, shared by the file's tests; a clean test profile before and after each test, and
+// (when asked) a new stand-in taskbar on the test desktop. After each test, nothing of it may
+// show on the user's own desktop or have taken the focus there.
 
 import { after, afterEach, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { APP_DIR, CLIENT_ID, Driver, launch, resetProfile } from './app.mjs';
-import { chromiumRules, library, startFakeSpotify } from './fake-spotify.mjs';
+import { SCOPE, chromiumRules, library, startFakeSpotify } from './fake-spotify.mjs';
 
-export function suite({ browser: wantBrowser = false } = {}) {
-  const ctx = { driver: null, fake: null, browser: null, app: null };
+export function suite({ browser: wantBrowser = false, taskbar = false } = {}) {
+  const ctx = { driver: null, fake: null, browser: null, app: null, taskbar: null };
   // Started by the first test that runs: when a name filter skips every test in a file, Node
   // still runs its before() hooks but not its after() hooks, and the server would keep it alive.
   const init = async () => {
@@ -25,16 +28,30 @@ export function suite({ browser: wantBrowser = false } = {}) {
     s.lib = library();
     s.user.product = 'premium';
     s.authorize = 'allow';
+    s.scope = SCOPE;
+    s.after = [];
+    s.afterNamesPlaylist = true;
+    s.browserUser = null;
     s.faults.length = 0;
+    s.holds.length = 0;
     s.requests.length = 0;
     s.play = null;
     s.pendingShuffle = undefined;
     s.devices.clear();
+    if (taskbar) ctx.taskbar = await ctx.driver.cmd('taskbar');
   });
   afterEach(async () => {
     const app = ctx.app;
     ctx.app = null;
-    try { await app?.stop(); } finally { await resetProfile(ctx.driver); }
+    try {
+      const seen = await ctx.driver.cmd('screen');
+      assert.ok(!seen.focus && seen.windows === 0, `a test copy of Aux reached the user's desktop (focus: ${seen.focus}, windows: ${seen.windows})`);
+    } finally {
+      try { await app?.stop(); } finally {
+        await resetProfile(ctx.driver);
+        if (taskbar) await ctx.driver.cmd('notaskbar');
+      }
+    }
   });
   after(async () => {
     await ctx.browser?.close();

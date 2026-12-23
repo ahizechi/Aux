@@ -2,7 +2,7 @@
 // Chromium, and a local fake of Spotify's accounts service and Web API.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CLIENT_ID, CREDENTIAL, regValue } from '../lib/app.mjs';
+import { CLIENT_ID, CREDENTIAL, ID, regValue, until } from '../lib/app.mjs';
 import { suite } from '../lib/suite.mjs';
 
 const t = suite({ browser: true });
@@ -41,7 +41,7 @@ test('a new user signs in through the setup page, sees their playlists, and stay
 
   const authorize = t.fake.find('GET', '/authorize').at(-1);
   assert.equal(authorize.query.client_id, CLIENT_ID);
-  for (const scope of ['streaming', 'user-modify-playback-state', 'playlist-read-private']) {
+  for (const scope of ['streaming', 'user-modify-playback-state', 'playlist-read-private', 'playlist-modify-public', 'playlist-modify-private']) {
     assert.ok(authorize.query.scope.split(' ').includes(scope), `scope ${scope} is asked for`);
   }
   // The fake only issues tokens for a matching PKCE verifier, so a token here proves it.
@@ -82,12 +82,46 @@ test('a sign-in Spotify has revoked asks the user to sign in again and is forgot
   assert.equal(await storedToken(), null);
 });
 
-test('signing out forgets the sign-in but keeps the Client ID for next time', async () => {
+test('signing out holds when Spotify answers an earlier request afterwards', async () => {
   const app = await t.start({ signedIn: true });
+  await app.waitFor('Playlist 1, 5 songs');
+  // The access token runs out, and Spotify is slow to answer with a new sign-in.
+  t.fake.state.access.clear();
+  t.fake.fail('POST', '/api/token', 200, { body: { access_token: 'late', token_type: 'Bearer', expires_in: 3600, refresh_token: 'late-refresh' } });
+  const release = t.fake.hold('POST', '/api/token');
+  const asked = t.fake.find('POST', '/api/token').length;
+  await app.press('Playlist 1, 5 songs');
+  await until(() => t.fake.find('POST', '/api/token').length > asked, 'Aux to ask for a new token');
+  await app.press(ID.back);
+  await app.press(ID.settings);
+  await app.press(ID.signOut);
+  await app.waitFor('Sign in');
+  release();
+  await new Promise(r => setTimeout(r, 1500));
+  assert.equal((await t.driver.cmd('credread ' + CREDENTIAL)).value ?? null, null, 'no sign-in is stored');
+  assert.ok(await app.control('Sign in'));
+});
+
+test('signing out keeps the Client ID, so signing in again only takes Continue', async () => {
+  const app = await t.start({ signedIn: true, settings: { Theme: 1 } });
   await app.waitFor('Playlist 1, 5 songs');
   await app.press('Settings');
   await app.press('Sign out');
   await app.waitFor('Sign in');
   assert.equal(await storedToken(), null);
   assert.equal(regValue('ClientId'), CLIENT_ID);
+
+  const page = await openSetup(app);
+  assert.equal(await page.getByRole('textbox', { name: 'Client ID' }).inputValue(), CLIENT_ID);
+  // The page looks like the flyout: light, as Settings has it here.
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(250, 250, 250)');
+  // Making a Spotify app is out of the way, but still there for using another one.
+  const create = page.getByText('Create app');
+  assert.equal(await create.isVisible(), false);
+  await page.getByText('Use another Spotify app').click();
+  assert.equal(await create.isVisible(), true);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByRole('heading', { name: 'You’re signed in' }).waitFor();
+  await page.context().close();
+  await app.waitFor('Playlist 1, 5 songs');
 });

@@ -24,6 +24,7 @@
       if (r.error === 'authentication') { this._emit('authentication_error', { message: 'Invalid token scopes.' }); return false; }
       if (r.error === 'account') { this._emit('account_error', { message: 'This functionality is restricted to premium users only' }); return false; }
       this._events = new EventSource(BASE + '/events?device=' + this._id);
+      this._events.addEventListener('not_ready', () => this._emit('not_ready', { device_id: this._id }));
       this._events.onmessage = e => { this._state = JSON.parse(e.data); this._emit('player_state_changed', this._state); };
       this._emit('ready', { device_id: this._id });
       return true;

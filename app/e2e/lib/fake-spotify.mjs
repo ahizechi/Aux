@@ -68,7 +68,7 @@ export function library({ playlists = 3, songs = () => 5, names } = {}) {
   for (let i = 0; i < playlists; i++) {
     const id = 'pl' + String(i).padStart(4, '0');
     const n = songs(i);
-    lists.push({ id, uri: 'spotify:playlist:' + id, name: names?.[i] ?? `Playlist ${i + 1}`, own: i % 2 === 0, total: n });
+    lists.push({ id, uri: 'spotify:playlist:' + id, name: names?.[i] ?? `Playlist ${i + 1}`, own: i % 2 === 0, total: n, version: 1 });
     tracks[id] = Array.from({ length: n }, (_, j) => ({
       name: `Song ${i + 1}.${j + 1}`, uri: `spotify:track:t${i}x${j}`, duration_ms: 200_000 + j * 1000,
       artists: [{ name: `Artist ${j + 1}` }], album: { name: `Album ${i + 1}`, images: [{ url: `https://i.scdn.co/image/c${i}`, width: 300, height: 300 }] },
@@ -76,6 +76,10 @@ export function library({ playlists = 3, songs = () => 5, names } = {}) {
   }
   return { lists, tracks };
 }
+
+/// What a sign-in from before Aux could add songs allows (0.2.5 and older).
+export const OLD_SCOPE = 'streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative';
+export const SCOPE = OLD_SCOPE + ' playlist-modify-public playlist-modify-private';
 
 export async function startFakeSpotify({ certDir, clientId }) {
   const { key, cert, spkiHash } = certificate(certDir);
@@ -86,8 +90,19 @@ export async function startFakeSpotify({ certDir, clientId }) {
     codes: new Map(),
     access: new Set(),
     refresh: new Map(),
+    /// Each access or refresh token's scope, and the one issueRefresh() gives.
+    scopes: new Map(),
+    scope: SCOPE,
+    /// The account the browser is signed in to, when it isn't `user`, and whose each token is.
+    browserUser: null,
+    users: new Map(),
+    /// Songs Spotify goes on to once a playlist ends (the fake stops there without any), and
+    /// whether it still names the playlist as what is playing then, as it does at first.
+    after: [],
+    afterNamesPlaylist: true,
     authorize: 'allow',
     faults: [],
+    holds: [],
     requests: [],
     devices: new Map(),
     play: null,
@@ -102,10 +117,22 @@ export async function startFakeSpotify({ certDir, clientId }) {
     find(method, path) { return s.requests.filter(r => r.method === method && r.path === path); },
     /// The next matching request gets this answer instead (once, or `times`).
     fail(method, path, status, { body, headers, times = 1 } = {}) { s.faults.push({ method, path, status, body, headers, times }); },
+    /// Holds the next matching request until the returned function is called: its answer, worked
+    /// out at once, or with `arrives` the request itself, as if it were still on its way.
+    hold(method, path, { arrives = false } = {}) {
+      let release;
+      s.holds.push({ method, path, arrives, until: new Promise(r => { release = r; }) });
+      return release;
+    },
+    /// Something other than a playlist of the library starts on Aux's device, from a phone say:
+    /// `context` is what Spotify names as its source (null for none).
+    playElsewhere(context, song) { Object.assign(s.play, { context, extra: song, pos: 0, at: Date.now(), paused: false }); push(); },
+    /// Spotify loses the player for a moment: the SDK says its device is gone.
+    dropDevice() { for (const d of s.devices.values()) for (const c of d.streams) c.write('event: not_ready\ndata: {}\n\n'); },
     /// A refresh token issued to the app now counts as revoked.
     revokeAll() { s.refresh.clear(); s.access.clear(); },
     /// A refresh token for the test to put in Credential Manager, as if signed in before.
-    issueRefresh() { const t = token(); s.refresh.set(t, s.clientId); return t; },
+    issueRefresh() { const t = token(); s.refresh.set(t, s.clientId); s.scopes.set(t, s.scope); return t; },
     get device() { return [...s.devices.values()].find(d => d.connected) || null; },
     get playback() { return s.play && { ...s.play, position: position() }; },
     async close() {
@@ -123,7 +150,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
 
   function current() {
     const p = s.play;
-    return p && s.lib.tracks[p.list][p.index];
+    return p && (p.extra ?? s.lib.tracks[p.list][p.index]);
   }
 
   function sdkState() {
@@ -132,7 +159,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
     return {
       paused: p.paused, position: position(), duration: tr.duration_ms, shuffle: p.shuffle,
       repeat_mode: ['off', 'context', 'track'].indexOf(p.repeat), timestamp: Date.now(),
-      context: { uri: 'spotify:playlist:' + p.list, metadata: {} },
+      context: { uri: p.context !== undefined ? p.context : p.extra && !s.afterNamesPlaylist ? null : 'spotify:playlist:' + p.list, metadata: {} },
       track_window: { current_track: { ...tr, id: tr.uri.split(':').pop(), type: 'track' }, previous_tracks: [], next_tracks: [] },
     };
   }
@@ -157,13 +184,21 @@ export async function startFakeSpotify({ certDir, clientId }) {
   function skip(step) {
     const p = s.play, n = s.lib.tracks[p.list].length;
     let i = p.index + step;
+    if (p.extra && step < 0) { p.extra = null; i = p.index; }
+    else if (p.extra || (i >= n && p.repeat === 'off' && s.after.length)) {
+      const at = p.extra ? s.after.indexOf(p.extra) + 1 : 0;
+      p.extra = s.after[at % s.after.length]; p.pos = 0; p.at = Date.now(); p.paused = false;
+      push();
+      return;
+    }
     if (i >= n) { if (p.repeat === 'off') { p.paused = true; setPos(0); push(); return; } i = 0; }
     if (i < 0) i = 0;
     p.index = i; p.pos = 0; p.at = Date.now(); p.paused = false;
     push();
   }
 
-  const send = (res, status, body, headers = {}) => {
+  const send = async (res, status, body, headers = {}) => {
+    if (res.held) await res.held;
     const isJson = body !== undefined && typeof body !== 'string' && !Buffer.isBuffer(body);
     res.writeHead(status, { 'Access-Control-Allow-Origin': '*', ...(isJson ? { 'Content-Type': 'application/json' } : {}), ...headers });
     res.end(isJson ? JSON.stringify(body) : body);
@@ -184,6 +219,11 @@ export async function startFakeSpotify({ certDir, clientId }) {
 
     if (req.method === 'OPTIONS') {
       return send(res, 204, '', { 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Max-Age': '600' });
+    }
+    const hold = s.holds.findIndex(h => h.method === req.method && h.path === url.pathname);
+    if (hold >= 0) {
+      const h = s.holds.splice(hold, 1)[0];
+      if (h.arrives) await h.until; else res.held = h.until;
     }
     const fault = s.faults.find(f => f.method === req.method && f.path === url.pathname && f.times > 0);
     if (fault) {
@@ -231,13 +271,17 @@ export async function startFakeSpotify({ certDir, clientId }) {
         if (b64url(createHash('sha256').update(f.code_verifier || '').digest()) !== c.challenge) return fail('invalid_grant', 'code_verifier was incorrect');
         const access = token(), refresh = token();
         s.access.add(access); s.refresh.set(refresh, f.client_id);
+        s.scopes.set(access, c.scope); s.scopes.set(refresh, c.scope);
+        if (s.browserUser) { s.users.set(access, s.browserUser); s.users.set(refresh, s.browserUser); }
         return send(res, 200, { access_token: access, token_type: 'Bearer', expires_in: 3600, refresh_token: refresh, scope: c.scope });
       }
       if (f.grant_type === 'refresh_token') {
         if (s.refresh.get(f.refresh_token) !== f.client_id) return fail('invalid_grant', 'Refresh token revoked');
         const access = token();
-        s.access.add(access);
-        return send(res, 200, { access_token: access, token_type: 'Bearer', expires_in: 3600, scope: '' });
+        const scope = s.scopes.get(f.refresh_token) || '';
+        s.access.add(access); s.scopes.set(access, scope);
+        if (s.users.has(f.refresh_token)) s.users.set(access, s.users.get(f.refresh_token));
+        return send(res, 200, { access_token: access, token_type: 'Bearer', expires_in: 3600, scope });
       }
       return fail('unsupported_grant_type', 'grant_type must be authorization_code or refresh_token');
     }
@@ -256,11 +300,11 @@ export async function startFakeSpotify({ certDir, clientId }) {
     const json = () => { try { return body ? JSON.parse(body) : {}; } catch { return {}; } };
     const deviceOk = id => id && s.devices.get(id)?.connected;
 
-    if (req.method === 'GET' && p === 'me') return send(res, 200, { ...s.user, email: 'listener@example.com', country: 'GB' });
+    if (req.method === 'GET' && p === 'me') return send(res, 200, { ...(s.users.get(/^Bearer (.+)$/.exec(req.headers.authorization)[1]) ?? s.user), email: 'listener@example.com', country: 'GB' });
     if (req.method === 'GET' && p === 'me/playlists') {
       const items = s.lib.lists.map(l => ({ id: l.id, uri: l.uri, name: l.name, owner: { id: l.own ? s.user.id : 'someone-else' },
         images: [{ url: `https://i.scdn.co/image/c${Number(l.id.slice(2))}`, width: 300, height: 300 }],
-        items: { total: l.total, href: '' } }));
+        items: { total: l.total, href: '' }, snapshot_id: `${l.id}-v${l.version}` }));
       return send(res, 200, page(items, offset, Math.min(limit, 50), 'me/playlists'));
     }
     let m = /^playlists\/([^/]+)\/(items|tracks)$/.exec(p);
@@ -272,6 +316,18 @@ export async function startFakeSpotify({ certDir, clientId }) {
       if (m[2] === 'tracks') return apiError(res, 410, 'Use /items');
       const items = s.lib.tracks[list.id].map(t => ({ added_at: '2026-01-01T00:00:00Z', item: t }));
       return send(res, 200, page(items, offset, limit, `playlists/${list.id}/items`));
+    }
+    if (req.method === 'POST' && m && m[2] === 'items') {
+      const list = s.lib.lists.find(l => l.id === m[1]);
+      const scope = s.scopes.get(/^Bearer (.+)$/.exec(req.headers.authorization)[1]) || '';
+      if (!scope.includes('playlist-modify-private')) return apiError(res, 403, 'Insufficient client scope');
+      if (!list?.own) return apiError(res, 403, 'Forbidden');
+      // Like Spotify, it adds a song again if asked to.
+      for (const uri of json().uris) {
+        s.lib.tracks[list.id].push(s.after.find(t => t.uri === uri) ?? { name: uri, uri, duration_ms: 1000, artists: [], album: { images: [] } });
+      }
+      list.total = s.lib.tracks[list.id].length; list.version++;
+      return send(res, 201, { snapshot_id: `${list.id}-v${list.version}` });
     }
     if (req.method === 'PUT' && p === 'me/player/play') {
       if (!deviceOk(q.device_id)) return apiError(res, 404, 'Device not found');
