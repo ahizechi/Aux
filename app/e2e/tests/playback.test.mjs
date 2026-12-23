@@ -132,3 +132,42 @@ test('a command Spotify refuses is shown and the flyout goes back to Spotify’s
   await until(async () => ((await app.control(ID.shuffle)).state & STATE_CHECKED) === 0, 'Shuffle to show as off again');
   assert.equal(play().shuffle, false);
 });
+
+test('shuffle pressed twice quickly ends as it began, even when the first change is slow to arrive', async () => {
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+  const arrive = t.fake.hold('PUT', '/v1/me/player/shuffle', { arrives: true });
+  await app.press(ID.shuffle);
+  await until(() => t.fake.find('PUT', '/v1/me/player/shuffle').length === 1, 'the first change to be sent');
+  await app.press(ID.shuffle);
+  await app.press(ID.toggle);
+  await waitPlayback(p => p.paused, 'a later command to get through');
+  arrive();
+  // Repeat, pressed last, reaches Spotify after both.
+  await app.press(ID.repeat);
+  await waitPlayback(p => p.repeat === 'context', 'repeat to reach Spotify');
+  assert.equal(play().shuffle, false);
+  assert.equal((await app.control(ID.shuffle)).state & STATE_CHECKED, 0, 'Shuffle shows as off');
+});
+
+test('repeat pressed quickly ends on the last choice, and only that one follows a slow first change', async () => {
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+  const arrive = t.fake.hold('PUT', '/v1/me/player/repeat', { arrives: true });
+  await app.press(ID.repeat);
+  await until(() => t.fake.find('PUT', '/v1/me/player/repeat').length === 1, 'the first change to be sent');
+  await app.press(ID.repeat);
+  await app.press(ID.repeat);
+  await app.press(ID.toggle);
+  await waitPlayback(p => p.paused, 'a later command to get through');
+  arrive();
+  await app.press(ID.shuffle);
+  await waitPlayback(p => p.shuffle, 'shuffle to reach Spotify');
+  assert.equal(play().repeat, 'off');
+  assert.equal((await app.control(ID.repeat)).value, 'Off');
+  assert.deepEqual(t.fake.find('PUT', '/v1/me/player/repeat').map(r => r.query.state), ['context', 'off']);
+});

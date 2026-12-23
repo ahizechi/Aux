@@ -288,6 +288,17 @@ async function resumeHere() {
 // A command didn't take: say so, and send the real state again, since the app may have shown
 // the change ahead of Spotify.
 function failed(msg) { send({ t: 'error', msg }); sendState(lastState); }
+// Shuffle and repeat changes go to Spotify one at a time: two at once can arrive in the wrong
+// order. One already replaced by a later press when its turn comes isn't sent. Returns whether
+// it took (or no longer matters).
+const newest = {}; let modes = Promise.resolve();
+function setMode(kind, state) {
+  const mine = newest[kind] = {};
+  const turn = modes.then(async () => newest[kind] !== mine
+    || (await api(`me/player/${kind}?state=${state}&device_id=${deviceId}`, { method: 'PUT' })).ok || newest[kind] !== mine);
+  modes = turn.catch(() => {});
+  return turn;
+}
 async function cmd(m) {
   try {
     switch (m.t) {
@@ -310,12 +321,11 @@ async function cmd(m) {
         // Shuffle is set before playing so the first song is a random one; a device that isn't
         // active yet can refuse it, so it is set again once playback has started.
         let shuffled = true;
-        const setShuffle = async () => (await api(`me/player/shuffle?state=${!!m.shuffle}&device_id=${deviceId}`, { method: 'PUT' })).ok;
-        if (m.shuffle !== undefined && deviceId) shuffled = await setShuffle();
+        if (m.shuffle !== undefined && deviceId) shuffled = await setMode('shuffle', !!m.shuffle);
         const body = { context_uri: m.context };
         if (m.uri) body.offset = { uri: m.uri };
         else if (m.offset >= 0) body.offset = { position: m.offset };
-        if (await playHere(body) && !shuffled) { await setShuffle(); if (m.shuffle && player) await player.nextTrack(); }
+        if (await playHere(body) && !shuffled) { await setMode('shuffle', !!m.shuffle); if (m.shuffle && player) await player.nextTrack(); }
         break;
       }
       case 'toggle':
@@ -331,13 +341,10 @@ async function cmd(m) {
       case 'volume': volume = Math.min(1, Math.max(0, m.v)); if (player) await player.setVolume(gain(volume)); break;
       // The app sends the value it shows (it changes it at once), so quick clicks can't drift.
       case 'shuffle':
-        if (here() && deviceId && !(await api(`me/player/shuffle?state=${!!m.on}&device_id=${deviceId}`, { method: 'PUT' })).ok) failed('Couldn’t change shuffle.');
+        if (here() && deviceId && !(await setMode('shuffle', !!m.on))) failed('Couldn’t change shuffle.');
         break;
       case 'repeat':
-        if (here() && deviceId) {
-          const mode = ['off', 'context', 'track'][m.mode] || 'off';
-          if (!(await api(`me/player/repeat?state=${mode}&device_id=${deviceId}`, { method: 'PUT' })).ok) failed('Couldn’t change repeat.');
-        }
+        if (here() && deviceId && !(await setMode('repeat', ['off', 'context', 'track'][m.mode] || 'off'))) failed('Couldn’t change repeat.');
         break;
       case 'image': image(m.key, m.url, m.size); break;
     }
