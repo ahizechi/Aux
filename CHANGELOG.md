@@ -4,6 +4,8 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
 ### Fixed
 
 - Dragging the player along the taskbar: held about halfway past your apps, it no longer flickers from one side to
