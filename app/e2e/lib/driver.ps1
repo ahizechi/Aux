@@ -81,6 +81,9 @@ public static class AuxDriver {
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
     [DllImport("user32.dll")] static extern IntPtr SetCapture(IntPtr h);
     [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetPropW(IntPtr h, string name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetPropW(IntPtr h, string name, IntPtr value);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr RemovePropW(IntPtr h, string name);
     struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
     struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y, priv; }
     delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -402,6 +405,14 @@ public static class AuxDriver {
         return s.Append("}").ToString();
     }
 
+    /// Waits until the widget has glided into place after a drag (it is marked as moving until then).
+    static void Settled(IntPtr b) {
+        for (int t = 0; GetPropW(b, "TaskbarWidgetMoving") != IntPtr.Zero; t += 5) {
+            if (t > 3000) throw new Exception("the widget never settled after the drag");
+            Thread.Sleep(5);
+        }
+    }
+
     /// Presses the widget in its middle and drags it `dx` pixels, a step at a time, the way the
     /// mouse would (each move in the widget's coordinates as it moves). `path` is its left edge in
     /// the taskbar after each step, while still held, and `held` whether it had the mouse to the
@@ -427,6 +438,7 @@ public static class AuxDriver {
         bool held = GetGUIThreadInfo(GetWindowThreadProcessId(b, out owner), ref gui) && gui.capture == b;
         GetWindowRect(b, out r);
         Send(b, WM_LBUTTONUP, IntPtr.Zero, L(startX + dx - r.L, y));
+        Settled(b);
         string info = BandInfo(pid);
         return info.Substring(0, info.Length - 1) + ",\"held\":" + B(held) + ",\"path\":[" + path + "]}";
     }
@@ -457,19 +469,56 @@ public static class AuxDriver {
         var gui = new GUITHREADINFO(); gui.size = Marshal.SizeOf(typeof(GUITHREADINFO));
         bool held = GetGUIThreadInfo(GetWindowThreadProcessId(b, out owner), ref gui) && gui.capture == b;
         if (!lost) Send(b, WM_LBUTTONUP, IntPtr.Zero, L(startX + offsets[offsets.Length - 1] - r.L, y));
+        Settled(b);
         string info = BandInfo(pid);
         IntPtr menu = Find("#32768", pid);
         return info.Substring(0, info.Length - 1) + ",\"menu\":" + B(menu != IntPtr.Zero && IsWindowVisible(menu)) + ",\"held\":" + B(held) + ",\"path\":[" + path + "],\"ms\":[" + ms + "]}";
     }
 
-    // Another program's widget in the taskbar. `hold` gives it the mouse, as while it is dragged.
+    /// Drags the widget by `dx` in one move and lets go. `glide` is every place it then passes, with
+    /// the time (ms). With `caught` it is pressed again on the way, held still for 100 ms and moved 15
+    /// pixels: `caught` is where it was at each of the three.
+    static string Glide(uint pid, int dx, bool caught) {
+        IntPtr b = MustBand(pid);
+        RECT r; GetWindowRect(b, out r);
+        int y = (r.B - r.T) / 2, half = (r.R - r.L) / 2, startX = r.L + half;
+        Func<int> left = () => { RECT n; GetWindowRect(b, out n); var a = new POINT(n.L, n.T); ScreenToClient(tray, ref a); return a.X; };
+        Send(b, WM_LBUTTONDOWN, (IntPtr)1, L(half, y));
+        Send(b, WM_MOUSEMOVE, (IntPtr)1, L(half + dx, y));
+        Send(b, WM_LBUTTONUP, IntPtr.Zero, L(half, y));
+        var glide = new StringBuilder(); var at = "";
+        var sw = Stopwatch.StartNew();
+        int last = int.MinValue;
+        while (GetPropW(b, "TaskbarWidgetMoving") != IntPtr.Zero && sw.ElapsedMilliseconds < 3000) {
+            int x = left();
+            if (x != last) glide.Append(glide.Length > 0 ? "," : "").Append("[" + sw.ElapsedMilliseconds + "," + x + "]");
+            last = x;
+            if (caught && sw.ElapsedMilliseconds >= 40) {
+                Send(b, WM_LBUTTONDOWN, (IntPtr)1, L(half, y));
+                at = left().ToString();
+                Thread.Sleep(100);
+                at += "," + left();
+                Send(b, WM_MOUSEMOVE, (IntPtr)1, L(half + 15, y));
+                at += "," + left();
+                Send(b, WM_LBUTTONUP, IntPtr.Zero, L(half, y));
+                caught = false;
+            }
+            Thread.Sleep(1);
+        }
+        string info = BandInfo(pid);
+        return info.Substring(0, info.Length - 1) + ",\"glide\":[" + glide + "],\"caught\":[" + at + "]}";
+    }
+
+    // Another program's widget in the taskbar. `how`: "hold" gives it the mouse, as while it is
+    // dragged; "moving" marks it as gliding into place after that.
     static IntPtr neighbour;
-    static string Neighbour(int left, int width, bool hold) {
+    static string Neighbour(int left, int width, string how) {
         return OnShell(() => {
             if (!IsWindow(neighbour))
                 neighbour = CreateWindowExW(0, "BUTTON", "Neighbour", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, left, 0, width, TASKBAR_H, tray, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
             SetWindowPos(neighbour, IntPtr.Zero, left, 0, width, TASKBAR_H, SWP_NOACTIVATE); // to the front
-            if (hold) SetCapture(neighbour); else ReleaseCapture();
+            if (how == "hold") SetCapture(neighbour); else ReleaseCapture();
+            if (how == "moving") SetPropW(neighbour, "TaskbarWidgetMoving", (IntPtr)1); else RemovePropW(neighbour, "TaskbarWidgetMoving");
             return NeighbourInfo();
         });
     }
@@ -607,7 +656,8 @@ public static class AuxDriver {
             case "dragpath": return DragPath(uint.Parse(args[0]), Array.ConvertAll(args[1].Split(','), int.Parse), args.Length > 2 && args[2] == "lost", args.Length > 2 && args[2] == "rclick");
             // What the widget answers when Windows asks whether a click on it activates the taskbar (3: no).
             case "mouseactivate": return "{\"answer\":" + (long)Send(MustBand(uint.Parse(arg)), 0x21, tray, (IntPtr)(1 | WM_LBUTTONDOWN << 16)) + "}";
-            case "neighbour": return arg == "" ? OnShell(() => NeighbourInfo()) : Neighbour(int.Parse(args[0]), int.Parse(args[1]), args.Length > 2 && args[2] == "hold");
+            case "neighbour": return arg == "" ? OnShell(() => NeighbourInfo()) : Neighbour(int.Parse(args[0]), int.Parse(args[1]), args.Length > 2 ? args[2] : "");
+            case "glide": return Glide(uint.Parse(args[0]), int.Parse(args[1]), args.Length > 2 && args[2] == "caught");
             case "click": return Click(uint.Parse(args[0]), double.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture));
             case "rclick": return RightClick(uint.Parse(arg));
             // Picks the open menu's first item with the keyboard.

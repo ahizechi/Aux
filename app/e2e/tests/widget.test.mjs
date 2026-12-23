@@ -69,40 +69,54 @@ test('a drag onto the taskbar’s buttons ends in the nearest free place instead
   await reachable(app, 'after the drag');
 });
 
-test('while it is dragged the widget only shows where it can stay, so letting go never moves it', async () => {
-  const app = await t.start();
-  const before = await app.placed();
-  const w = width(before), taken = [...t.taskbar.buttons, t.taskbar.notify];
-  // From beside the notification area, across all the buttons, to the far left.
-  const moved = await app.drag(60 - before.left);
-  for (const left of moved.path) for (const span of taken) assert.ok(!overlaps([left, left + w], span), `dragged to ${left}, the widget covers [${span}]`);
-  assert.equal(moved.left, moved.path.at(-1), 'letting go moved the widget');
-  // Let go over the buttons: it stays where it was showing, and that is the place remembered.
-  const [first] = t.taskbar.buttons;
-  const over = await app.drag(first[0] + 20 - moved.left);
-  assert.equal(over.left, over.path.at(-1), 'letting go moved the widget');
-  const scale = w / 180; // (the idle widget is 180 units wide)
-  await until(() => Math.abs(Number(regValue('BandX')) * scale - over.left) <= 1, 'the place it shows at to be saved');
-});
-
-test('a drag follows the pointer exactly, pixel for pixel, where the taskbar is free', async () => {
+test('a drag follows the pointer exactly, pixel for pixel, over whatever is in the taskbar', async () => {
   const app = await t.start();
   const { left } = await app.placed();
-  const offsets = Array.from({ length: 60 }, (_, i) => -5 - i * 2);
+  // From beside the notification area, across all the buttons, to the far left.
+  const offsets = Array.from({ length: 60 }, (_, i) => Math.round((20 - left) * (i + 1) / 60));
   const moved = await app.dragPath(offsets);
   assert.deepEqual(moved.path, offsets.map(d => left + d));
+  assert.equal(moved.left, 20, 'let go where the taskbar is free, it should stay there');
 });
 
-test('held halfway between two free places, the widget doesn’t flicker from one to the other', async () => {
+test('let go over the taskbar’s buttons, the widget settles beside them, and that place is saved', async () => {
   const app = await t.start();
-  const b = await app.placed();
-  const w = width(b), gap = Math.round(6 * w / 180), { buttons } = t.taskbar;
-  // Where the free place left of the buttons and the one right of them are equally near.
-  const middle = Math.round((buttons[0][0] - gap - w + buttons.at(-1)[1] + gap) / 2) - b.left;
-  // A hand that isn't quite still.
-  const { path } = await app.dragPath([-20, middle + 40, ...Array.from({ length: 30 }, (_, i) => middle + (i % 2 ? 3 : -3))]);
-  const hops = path.slice(2).filter((x, i) => Math.abs(x - path[i + 1]) > w).length;
-  assert.ok(hops <= 1, `the widget jumped across the buttons ${hops} times: ${path}`);
+  const before = await app.placed();
+  const w = width(before), scale = w / 180; // (the idle widget is 180 units wide)
+  const [first] = t.taskbar.buttons;
+  const moved = await app.drag(first[0] + 20 - before.left);
+  assert.ok(overlaps([moved.path.at(-1), moved.path.at(-1) + w], first), 'the drag should end over the button');
+  assert.ok(Math.abs(moved.right + 6 * scale - first[0]) <= 1, `it should rest just left of the buttons [${first}], not at [${moved.left}, ${moved.right}]`);
+  await until(() => Math.abs(Number(regValue('BandX')) * scale - moved.left) <= 1, 'the place it settled at to be saved');
+  await new Promise(r => setTimeout(r, 1000));
+  assert.equal((await app.band()).left, moved.left, 'it moved again after it had settled');
+});
+
+test('let go over the taskbar’s buttons, the widget glides into place, and can be caught on the way', async () => {
+  const app = await t.start({ env: { AUX_ANIMATIONS: '1' } });
+  const before = await app.placed();
+  const [first] = t.taskbar.buttons;
+  const drop = first[0] + 10;
+  const slid = await app.glide(drop - before.left);
+  const places = slid.glide.map(([, x]) => x);
+  assert.ok(places.length >= 4, `it jumped rather than glided: ${JSON.stringify(slid.glide)}`);
+  assert.ok(places.every((x, i) => i === 0 || x < places[i - 1]), `it didn't glide straight there: ${places}`);
+  assert.ok(slid.glide.at(-1)[0] < 400, `it took too long: ${JSON.stringify(slid.glide)}`);
+  assert.ok(!overlaps([slid.left, slid.right], first), `it settled on a button at ${slid.left}`);
+
+  const caught = await app.glide(drop - slid.left, 'caught');
+  const [at, held, moved] = caught.caught;
+  assert.ok(at < drop && at > slid.left, `it should be caught between ${drop} and ${slid.left}, not at ${at}`);
+  assert.equal(held, at, 'it kept gliding under the pointer');
+  assert.equal(moved, at + 15, 'it didn’t follow the pointer after it was caught');
+  assert.ok(!overlaps([caught.left, caught.right], first), `let go again, it stayed on a button at ${caught.left}`);
+});
+
+test('the widget can’t be dragged over the notification area', async () => {
+  const app = await t.start();
+  await app.placed();
+  const moved = await app.dragPath([-100, 100, 400]);
+  for (const left of moved.path) assert.ok(left + width(moved) <= t.taskbar.notify[0], `dragged to ${left}, it covers the notification area [${t.taskbar.notify}]`);
 });
 
 test('a release Windows never delivered doesn’t leave the widget stuck to the pointer', async () => {
@@ -139,6 +153,12 @@ test('another program’s widget dragged across Aux doesn’t push it away; left
     assert.equal((await app.band()).left, b.left, 'Aux moved while the other widget was being dragged');
     await new Promise(r => setTimeout(r, 200));
   }
+  // Let go, but still gliding into place.
+  await t.driver.cmd(`neighbour ${b.left + 30} 60 moving`);
+  for (const end = Date.now() + 4000; Date.now() < end;) {
+    assert.equal((await app.band()).left, b.left, 'Aux moved before the other widget had settled');
+    await new Promise(r => setTimeout(r, 200));
+  }
   const dropped = await t.driver.cmd(`neighbour ${b.left + 30} 60`);
   await until(async () => { const n = await app.band(); return !overlaps([n.left, n.right], dropped.span); }, 'Aux to make room');
   assert.deepEqual((await t.driver.cmd('neighbour')).span, dropped.span, 'the other widget was moved');
@@ -146,13 +166,18 @@ test('another program’s widget dragged across Aux doesn’t push it away; left
   await until(async () => (await app.band()).left === b.left, 'Aux to go back to its place');
 });
 
-test('Aux keeps clear of another program’s widget when dragged at it, and doesn’t put itself in front of it', async () => {
+test('dragged across another program’s widget and let go on it, Aux settles beside it, and doesn’t stay in front of it', async () => {
   const app = await t.start();
   const b = await reachable(app, 'at start');
   const other = await t.driver.cmd(`neighbour ${b.left - 200} 60`);
   const w = width(b);
-  const moved = await app.dragPath(Array.from({ length: 80 }, (_, i) => -5 * (i + 1)));
-  for (const left of moved.path) assert.ok(!overlaps([left, left + w], other.span), `dragged to ${left}, Aux covers the other widget [${other.span}]`);
+  // Right across it, then back onto it.
+  const onto = other.span[0] - b.left;
+  const offsets = [...Array.from({ length: 80 }, (_, i) => -5 * (i + 1)), onto - 20, onto];
+  const moved = await app.dragPath(offsets);
+  assert.deepEqual(moved.path, offsets.map(d => b.left + d));
+  assert.ok(!overlaps([moved.left, moved.left + w], other.span), `let go on the other widget [${other.span}], Aux stayed on it at ${moved.left}`);
+  assert.deepEqual((await t.driver.cmd('neighbour')).span, other.span, 'the other widget was moved');
   await reachable(app, 'after the drag');
   await t.driver.cmd(`neighbour ${other.span[0]} 60`);
   await app.clickBand(20); // draws the widget again

@@ -220,6 +220,8 @@ export class App {
   /// Drags it through these offsets in pixels. `extra`: 'lost' (the last move comes with the button
   /// already up, and no release) or 'rclick' (a right-click halfway).
   dragPath(offsets, extra = '') { return this.driver.cmd(`dragpath ${this.pid} ${offsets.join(',')} ${extra}`); }
+  /// Drags it by `dx` pixels at once and watches it glide into place (see Glide in driver.ps1).
+  glide(dx, extra = '') { return this.driver.cmd(`glide ${this.pid} ${dx} ${extra}`); }
   /// Clicks the widget `at` layout units from its left edge, or from its right edge when negative.
   clickBand(at) { return this.driver.cmd(`click ${this.pid} ${at}`); }
 }

@@ -4,6 +4,11 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Changed
+
+- Dragging the player along the taskbar: it follows the pointer smoothly instead of hopping past your apps. Let go on
+  top of something, it glides into the nearest free space.
+
 ### Fixed
 
 - Shuffle and repeat pressed quickly, or one right after the other, could still end on the wrong choice. 0.3.2 fixed

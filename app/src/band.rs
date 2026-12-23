@@ -1,14 +1,14 @@
 //! The taskbar widget: what's playing (cover, song, artist, a thin progress line) with previous,
 //! play/pause and next, inside the taskbar itself. It is the app's way in: click it for the flyout
 //! (right-click offers only Quit). It is a child window of Explorer's taskbar (Shell_TrayWnd),
-//! so it moves, hides and auto-hides with it. It can be dragged along the taskbar, but never sits
-//! on anything already there: it keeps to the free gaps between the Start and app buttons, the
-//! notification area and other programs' widgets, found with UI Automation. It draws with
-//! per-pixel alpha (a layered child window) for its rounded corners.
+//! so it moves, hides and auto-hides with it. Dragged along the taskbar it follows the pointer, over
+//! whatever is there; let go, it glides into the nearest free gap between the Start and app
+//! buttons, the notification area and other programs' widgets, found with UI Automation. It draws
+//! with per-pixel alpha (a layered child window) for its rounded corners.
 
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -47,8 +47,12 @@ const BTN: f32 = 28.0;
 const GAP: f32 = 8.0;
 /// How far (layout units) the pointer must travel before a press becomes a drag.
 const DRAG_SLOP: i32 = 4;
-/// How much nearer (in layout units) another free gap must be before a drag hops over to it.
-const HOP: f32 = 24.0;
+/// The glide from where it was let go to its free gap: how long, and its timer on the widget.
+const GLIDE: Duration = Duration::from_millis(160);
+pub const T_GLIDE: usize = 1;
+/// Set on the widget's window from lifting it until it has settled. BatteryHub's taskbar strip
+/// sets it too: each leaves the other where it is until then.
+const MOVING: PCWSTR = w!("TaskbarWidgetMoving");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
@@ -139,6 +143,8 @@ pub struct Band {
     mode: Mode,
     press: Option<(POINT, i32, Hit)>,
     pub dragging: bool,
+    /// Let go and gliding into place: from where (taskbar pixels), and since when. To `want`.
+    glide: Option<(i32, Instant)>,
     tracking: bool,
     /// Drawing surface, kept between frames: a DIB section, its DC and a Direct2D target on it.
     surface: Option<Surface>,
@@ -211,6 +217,7 @@ impl Band {
                 mode: Mode::Idle,
                 press: None,
                 dragging: false,
+                glide: None,
                 tracking: false,
                 surface: None,
                 cover: None,
@@ -250,6 +257,7 @@ impl Band {
         self.left = None;
         self.dragging = false;
         self.press = None;
+        self.settled();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -343,14 +351,18 @@ impl Band {
         r
     }
 
-    /// Whether something else in the taskbar has the mouse: another program's widget is being
-    /// dragged, perhaps across this one. Then this one stays put, and makes room once it is let go.
+    /// Whether another program's widget is being dragged, perhaps across this one: something else in
+    /// the taskbar has the mouse, or says it is moving. Then this one stays put, and makes room once
+    /// that one has settled.
     /// (Windows in one taskbar share their input, so the taskbar's thread knows who has the mouse.)
     fn other_dragging(&self) -> bool {
         let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
         unsafe {
             let mut next = GetWindow(self.tray, GW_CHILD).ok();
             while let Some(h) = next.filter(|h| !h.is_invalid()) {
+                if h != self.hwnd && !GetPropW(h, MOVING).is_invalid() {
+                    return true;
+                }
                 if h != self.hwnd
                     && GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gui).is_ok()
                     && !gui.hwndCapture.is_invalid()
@@ -399,8 +411,6 @@ impl Band {
 
     /// The free left edge nearest to `want` for a widget `w` pixels wide, keeping a small gap
     /// from everything else in the taskbar. With no free gap wide enough it stays at `want`.
-    /// During a drag it leaves the gap it is in only for one that is clearly nearer: held about
-    /// halfway between two, it would otherwise flicker from one to the other.
     fn free_spot(&mut self, want: i32, w: i32) -> i32 {
         let gap = (6.0 * self.scale).round() as i32;
         let tray_w = self.tray_client().right;
@@ -419,13 +429,10 @@ impl Band {
         if tray_w > x {
             free.push((x, tray_w));
         }
-        let here = self.left.filter(|_| self.dragging);
-        let keep = (HOP * self.scale).round() as i32;
         free.iter()
             .filter(|&&(a, b)| b - a >= w)
-            .map(|&(a, b)| (want.clamp(a, b - w), here.is_some_and(|x| (a..=b - w).contains(&x))))
-            .min_by_key(|&(p, here)| (p - want).abs() - if here { keep } else { 0 })
-            .map(|(p, _)| p)
+            .map(|&(a, b)| want.clamp(a, b - w))
+            .min_by_key(|p| (p - want).abs())
             .unwrap_or_else(|| want.clamp(0, (tray_w - w).max(0)))
     }
 
@@ -460,7 +467,7 @@ impl Band {
         }
         let wait = self.other_dragging();
         let left = match self.left {
-            Some(l) if self.dragging || wait || (!self.dirty && w == self.placed_w) => l,
+            Some(l) if self.dragging || self.glide.is_some() || wait || (!self.dirty && w == self.placed_w) => l,
             _ => self.free_spot(self.want.unwrap_or(0), w),
         };
         self.dirty = wait;
@@ -476,11 +483,67 @@ impl Band {
         self.draw(g, now, shown, cover_px, style, w_dip, h as f32 / s);
     }
 
-    /// Moves the widget during a drag, to the free place nearest to `left` (pixels from the
-    /// taskbar's left edge). It slides along a gap and hops over what is in the way, so it only
-    /// ever shows where it can stay and doesn't move when it is let go.
+    /// How far right a drag may take it: up to the notification area.
+    fn furthest(&self) -> i32 {
+        let end = unsafe {
+            let mut r = RECT::default();
+            match FindWindowExW(Some(self.tray), None, w!("TrayNotifyWnd"), PCWSTR::null()) {
+                Ok(h) if IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() => self.to_client(r.left, r.right).0,
+                _ => self.tray_client().right,
+            }
+        };
+        (end - self.size.0).max(0)
+    }
+
+    /// Lifts the widget: above everything it may cross.
+    fn lift(&mut self) {
+        self.dragging = true;
+        self.hover = None;
+        unsafe {
+            let _ = SetPropW(self.hwnd, MOVING, Some(HANDLE(self.hwnd.0)));
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Let go: it belongs in the free place nearest to where it is, and glides there (at once when
+    /// Windows' animations are off).
+    fn land(&mut self) {
+        let from = self.left.unwrap_or(0);
+        let to = self.free_spot(from, self.size.0);
+        self.want = Some(to);
+        self.hover = None;
+        self.glide = Some((from, Instant::now()));
+        if to == from || !crate::animations_on() || unsafe { SetTimer(Some(self.hwnd), T_GLIDE, USER_TIMER_MINIMUM, None) } == 0 {
+            self.move_to(to);
+            self.settled();
+        }
+    }
+
+    /// The glide's next step. True once it has settled and needs drawing as at rest.
+    pub fn glide_step(&mut self) -> bool {
+        let (Some((from, since)), Some(to)) = (self.glide, self.want) else { return false };
+        let t = (since.elapsed().as_secs_f32() / GLIDE.as_secs_f32()).min(1.0);
+        // Fast at first, then easing in.
+        self.move_to(to + ((from - to) as f32 * (1.0 - t).powi(3)).round() as i32);
+        if t < 1.0 {
+            return false;
+        }
+        self.settled();
+        true
+    }
+
+    /// Ends the glide, if there is one: from now on it is placed like any widget at rest.
+    fn settled(&mut self) {
+        self.glide = None;
+        self.dirty = true;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_GLIDE);
+            let _ = RemovePropW(self.hwnd, MOVING);
+        }
+    }
+
+    /// Moves the widget, and nothing else about it (pixels from the taskbar's left edge).
     fn move_to(&mut self, left: i32) {
-        let left = self.free_spot(left, self.size.0);
         if self.left == Some(left) {
             return;
         }
@@ -541,7 +604,7 @@ impl Band {
             }
             if let Ok(p) = Paint::new(rt, g) {
                 let cover = self.cover.as_ref().filter(|(u, _)| u == url).map(|(_, b)| b);
-                let look = Look { style, mode: self.mode, hover: self.hover, pressed: self.press.map(|(_, _, h)| h), dragging: self.dragging };
+                let look = Look { style, mode: self.mode, hover: self.hover, pressed: self.press.map(|(_, _, h)| h), dragging: self.dragging || self.glide.is_some() };
                 paint(&p, &look, now, cover, &shown.title, &shown.sub, w, h);
             }
             if rt.EndDraw(None, None).is_err() {
@@ -572,11 +635,10 @@ impl Band {
             let slop = (DRAG_SLOP as f32 * self.scale).round() as i32;
             let lifted = !self.dragging && (screen.x - start.x).abs() > slop;
             if lifted {
-                self.dragging = true;
-                self.hover = None;
+                self.lift();
             }
             if self.dragging {
-                self.move_to(left0 + screen.x - start.x);
+                self.move_to((left0 + screen.x - start.x).clamp(0, self.furthest()));
             }
             if lifted || self.dragging {
                 return lifted;
@@ -612,8 +674,10 @@ impl Band {
 
     pub fn mouse_down(&mut self, x: i32, screen: POINT) {
         self.press = Some((screen, self.left.unwrap_or(0), self.hit(x)));
-        self.dragging = false;
+        // Caught in mid-glide, the drag goes on from here.
+        self.dragging = self.glide.take().is_some();
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_GLIDE);
             SetCapture(self.hwnd);
         }
     }
@@ -626,11 +690,10 @@ impl Band {
         unsafe {
             let _ = ReleaseCapture();
         }
-        if dragged {
-            self.want = self.left;
-            self.dirty = true;
-        }
         self.hover = self.under(x, screen);
+        if dragged {
+            self.land();
+        }
         match press {
             Some((_, _, h)) if !dragged && self.hover == Some(h) => (Some(h), false),
             _ => (None, dragged),
@@ -644,8 +707,7 @@ impl Band {
         let dragged = self.dragging;
         self.dragging = false;
         if dragged {
-            self.want = self.left;
-            self.dirty = true;
+            self.land();
         }
         (pressed, dragged)
     }

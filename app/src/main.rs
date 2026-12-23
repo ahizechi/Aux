@@ -346,6 +346,10 @@ fn invalidate(hwnd: HWND) {
 }
 
 fn animations_on() -> bool {
+    // The tests can't turn Windows' own setting on: it is the user's.
+    if cfg!(debug_assertions) && std::env::var_os("AUX_ANIMATIONS").is_some() {
+        return true;
+    }
     let mut on = windows::core::BOOL(1);
     unsafe {
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut windows::core::BOOL as *mut _),
@@ -853,7 +857,7 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                // Capture was taken away mid-press: forget the press (a drag keeps where it got to),
+                // Capture was taken away mid-press: forget the press (a drag is let go where it got to),
                 // or the next pointer move over the widget would start dragging it.
                 with(|a| {
                     let Some((pressed, dragged)) = a.band.as_mut().map(|b| b.cancel_press()) else { return };
@@ -861,6 +865,14 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         save_band_place(a);
                     }
                     if pressed {
+                        sync_band(a);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == band::T_GLIDE => {
+                with(|a| {
+                    if a.band.as_mut().is_some_and(|b| b.glide_step()) {
                         sync_band(a);
                     }
                 });
