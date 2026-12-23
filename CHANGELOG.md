@@ -4,6 +4,8 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-23
+
 ### Changed
 
 - Dragging the player along the taskbar: it follows the pointer smoothly instead of hopping past your apps. Let go on
