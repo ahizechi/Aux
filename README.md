@@ -8,7 +8,7 @@ Aux plays your Spotify playlists from a small player on the taskbar, so you don'
 playlist, then play, pause, skip, seek, shuffle and repeat from the taskbar or the panel above it. It uses
 Spotify's own web player, so it plays what your Premium account plays.
 
-https://github.com/user-attachments/assets/666bb10d-6535-4e37-be84-7de474f654cf
+https://github.com/user-attachments/assets/764023ea-187c-4096-8c30-8e4a0e2446d8
 
 <p>
   <img src="docs/images/flyout.png" height="300" alt="The Aux panel: a list of playlists with their covers and song counts, the one playing marked with a small bars icon, and below it the current song with its cover, a plus to add it to the playlist, a progress bar, and shuffle, previous, play, next and repeat buttons">
