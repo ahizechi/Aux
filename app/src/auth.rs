@@ -78,6 +78,11 @@ pub fn cancel() {
     URL_READY.notify_all();
 }
 
+/// Whether the browser may still answer: false once it has, was cancelled, or time ran out.
+pub fn under_way() -> bool {
+    SESSION.lock().unwrap().is_some()
+}
+
 pub fn open_browser(url: &str) {
     unsafe {
         let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);

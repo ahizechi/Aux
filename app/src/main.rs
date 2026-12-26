@@ -648,6 +648,7 @@ fn paint(app: &mut App) {
         let (w, h) = ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32);
         let scale = panel_scale(hwnd);
         app.ui.scale = scale;
+        app.ui.allowing &= auth::under_way();
         app.ui.viewport = h as f32 / scale;
         let dpi = scale * 96.0;
         if app.rt.is_none() {
@@ -1024,6 +1025,7 @@ fn on_engine(app: &mut App, raw: &str) {
                 _ => return auth::provide_url(&url),
             };
             if auth::begin_more(app.main, WM_AUTH, &store::client_id(), &url, more) {
+                app.ui.allowing = more == auth::More::LikedSongs;
                 toast(app, msg);
                 open_in_browser(&url);
             } else {
@@ -1655,6 +1657,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                                 if r.error.is_empty() && a.ui.status != Status::Ready {
                                     a.ui.status = Status::Connecting;
                                 }
+                                a.ui.allowing = false;
                                 invalidate(a.panel);
                             });
                         }

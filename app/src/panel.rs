@@ -47,6 +47,7 @@ const TEXT_X: f32 = EDGE + SLOT + 10.0;
 const ICON: f32 = 16.0;
 /// The button that asks to list Liked Songs.
 const ALLOW: &str = "Allow in browser";
+const WAITING: &str = "Waiting for your browser";
 /// Corners: covers, tick boxes and swatches; buttons and rows; and what floats above the rest.
 const R_SMALL: f32 = 4.0;
 const R_CTRL: f32 = 6.0;
@@ -209,6 +210,20 @@ pub fn is_liked(uri: &str) -> bool {
     uri.starts_with("spotify:user:") && uri.ends_with(":collection")
 }
 
+/// What a playlist's screen says in place of songs, when it has none to show.
+fn songs_note(pl: &Playlist, tracks: &Tracks) -> Option<String> {
+    if tracks.loading || !tracks.ask && tracks.readable && !tracks.items.is_empty() {
+        return None;
+    }
+    let note = match (tracks.ask, tracks.readable) {
+        (true, _) => "Spotify needs your OK to show Aux your liked songs. You can play them without it.",
+        (_, true) if is_liked(&pl.uri) => "No liked songs yet. Like some in Spotify.",
+        (_, true) => "This playlist has no songs.",
+        _ => "Spotify only lists the songs of your own playlists. You can still play this one.",
+    };
+    Some(tracks.msg.clone().unwrap_or_else(|| note.to_string()))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Track {
     pub name: String,
@@ -342,6 +357,8 @@ pub struct Ui {
     /// A slider being dragged, and its value (0 to 1).
     pub drag: Option<(Act, f32)>,
     pub toast: Option<String>,
+    /// The browser is asking whether Aux may list Liked Songs.
+    pub allowing: bool,
     pub images: HashMap<String, Img>,
     /// Covers to fetch: (url, pixels).
     pub want: Vec<(String, u32)>,
@@ -387,6 +404,7 @@ impl Ui {
             updates: Updates::Off,
             drag: None,
             toast: None,
+            allowing: false,
             images: HashMap::new(),
             want: Vec::new(),
             scale: 1.0,
@@ -610,7 +628,14 @@ impl Ui {
         }
         match self.status {
             // The list's own note when the playlists couldn't load: it is all that is shown.
-            Status::Ready => self.playlists.as_ref().map_or(self.playlists_msg.clone(), |_| None),
+            Status::Ready if self.playlists.is_none() => self.playlists_msg.clone(),
+            Status::Ready => match self.view {
+                View::Playlist(i) => self.playlist(i).and_then(|pl| {
+                    let tracks = self.tracks.get(&pl.id)?;
+                    if tracks.ask && self.allowing { Some(WAITING.into()) } else { songs_note(pl, tracks) }
+                }),
+                _ => None,
+            },
             Status::Connecting => Some("Connecting".into()),
             Status::Waiting => Some("Finish signing in in your browser".into()),
             Status::Starting => Some("Starting".into()),
@@ -980,6 +1005,12 @@ impl Ui {
         }
     }
 
+    /// The same status line as the header's Connecting: a dot and a word.
+    fn waiting(&self, p: &Paint, t: &Theme, y: f32) {
+        p.circle(EDGE + 3.5, y + 8.0, 3.5, t.warn, 1.0);
+        p.text(WAITING, Font::Small, rect(EDGE + 13.0, y, WIDTH - EDGE * 2.0 - 13.0, 16.0), t.muted, Align::Left, true);
+    }
+
     /// A short message where the rows would be.
     fn note(&self, p: &Paint, t: &Theme, msg: &str, top: f32) {
         p.text(msg, Font::Body, rect(EDGE, top + 14.0, WIDTH - EDGE * 2.0, 80.0), t.muted, Align::Left, false);
@@ -1063,24 +1094,19 @@ impl Ui {
             self.skeleton(p, t, top, bottom, true);
             return;
         }
-        if tracks.ask {
-            let msg = "Spotify needs your OK to show Aux your liked songs. You can play them without it.";
-            self.note(p, t, msg, top);
-            let y = top + 14.0 + p.g.measure(msg, Font::Body, WIDTH - EDGE * 2.0).1.ceil() + 14.0;
-            self.outlined(p, t, rect(EDGE, y, Self::outlined_w(p, ALLOW), CTRL), ALLOW, Font::Label, Act::AllowLiked);
-            return;
-        }
-        if !tracks.readable || tracks.items.is_empty() {
-            let msg = tracks.msg.clone().unwrap_or_else(|| {
-                if tracks.readable {
-                    "This playlist has no songs.".to_string()
-                } else {
-                    "Spotify only lists the songs of your own playlists. You can still play this one.".to_string()
-                }
-            });
+        let ask = tracks.ask;
+        if let Some(msg) = songs_note(&pl, tracks) {
             self.note(p, t, &msg, top);
+            if ask {
+                let y = top + 14.0 + p.g.measure(&msg, Font::Body, WIDTH - EDGE * 2.0).1.ceil() + 14.0;
+                self.outlined(p, t, rect(EDGE, y, Self::outlined_w(p, ALLOW), CTRL), ALLOW, Font::Label, Act::AllowLiked);
+                if self.allowing {
+                    self.waiting(p, t, y + CTRL + 14.0);
+                }
+            }
             return;
         }
+        let Some(tracks) = self.tracks.get(&pl.id) else { return };
         let n = tracks.items.len();
         let clip = rect(0.0, top, WIDTH, self.list_height);
         p.clip(clip);
@@ -1298,10 +1324,8 @@ impl Ui {
         }
 
         if self.status == Status::Waiting {
-            // The same status line as the header's Connecting: a dot and a word.
             y += 20.0;
-            p.circle(x + 3.5, y + 8.0, 3.5, t.warn, 1.0);
-            p.text("Waiting for your browser", Font::Small, rect(x + 13.0, y, w - 13.0, 16.0), t.muted, Align::Left, true);
+            self.waiting(p, t, y);
         }
 
         if self.status == Status::SignedOut {

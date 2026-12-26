@@ -4,6 +4,12 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Changed
+
+- Liked Songs shows that Aux is waiting for your browser while you allow it there, and says so when you have no liked
+  songs left.
+- Screen readers can read the note shown in place of a playlist's songs.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

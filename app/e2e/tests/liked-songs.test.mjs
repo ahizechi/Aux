@@ -120,6 +120,15 @@ test('no row without liked songs', async () => {
   assert.ok(!(await app.names()).some(n => n.startsWith('Liked Songs')));
 });
 
+test('unliking them all leaves a Liked Songs screen that says so', async () => {
+  t.fake.state.liked = likedSongs(2);
+  const app = await start();
+  await app.waitFor('Liked Songs, 2 songs');
+  t.fake.state.liked = [];
+  await app.press('Liked Songs, 2 songs');
+  await app.waitStatus('No liked songs yet. Like some in Spotify.');
+});
+
 test('Spotify failing to count the liked songs leaves the playlists and a row that still plays', async () => {
   t.fake.state.liked = likedSongs(3);
   t.fake.fail('GET', '/v1/me/tracks', 500);
@@ -155,6 +164,10 @@ test('an older sign-in plays Liked Songs, and lists them once allowed in the bro
   await until(() => t.fake.playback?.list === 'liked', 'Liked Songs to play without the permission');
   const before = await storedToken();
   await app.press('Allow in browser');
+  // Past the message that shows for 4 s, and with the button still there to open the page again.
+  await new Promise(r => setTimeout(r, 4500));
+  await app.waitStatus('Waiting for your browser');
+  assert.ok(await app.control('Allow in browser'));
   assert.equal(await answerInBrowser(app), 'Aux can show your liked songs');
   await app.waitFor('Liked 1 by Singer 1, playing');
   assert.equal(await app.control('Allow in browser'), null);
@@ -174,6 +187,7 @@ test('refusing it in the browser changes nothing', async () => {
   await app.press('Allow in browser');
   assert.equal(await answerInBrowser(app), 'Nothing was changed');
   await app.waitFor('Allow in browser');
+  await until(async () => !/Waiting/.test((await app.tree()).status || ''), 'the waiting line to go');
   assert.equal(await storedToken(), before);
 });
 

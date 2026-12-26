@@ -337,8 +337,13 @@ pub fn run(dir: Option<&String>) {
             ui.view = View::Playlist(0);
             ui.now = playing(false);
             ui.tracks.insert("liked".into(), crate::panel::Tracks { ask: true, ..Default::default() });
+            ui.allowing = dark;
         }));
     }
+    results.push(flyout(&g, &dir, "empty-liked", false, |ui| {
+        ui.view = View::Playlist(0);
+        ui.tracks.insert("liked".into(), crate::panel::Tracks { readable: true, ..Default::default() });
+    }));
     results.push(flyout(&g, &dir, "accent-teal", false, |ui| {
         ui.flags.accent = 2;
         ui.now = playing(false);
