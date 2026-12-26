@@ -14,6 +14,11 @@ What changed in each version of Aux, newest first.
 - Every update now installs by itself in the background, not only important ones. Aux still waits until nothing is
   playing and its panel is closed before it restarts.
 
+### Fixed
+
+- Shuffle at the top of a playlist starts on a random song. It always started with the playlist's first song, and now
+  and then shuffle was off afterwards.
+
 ## [0.3.3] - 2026-12-23
 
 ### Changed

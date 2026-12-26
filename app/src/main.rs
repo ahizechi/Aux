@@ -21,6 +21,8 @@ mod update;
 mod updating;
 
 use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCSTR, PCWSTR};
@@ -739,8 +741,23 @@ enum From<'a> {
     Index(usize),
     /// The song with this URI.
     Song(&'a str),
-    /// A random song, with shuffle on.
-    Shuffled,
+    /// The song in this place, with shuffle on. Without one (the playlist's length isn't known)
+    /// the page goes on from the first song to a random one.
+    Shuffled(Option<usize>),
+}
+
+/// A random place in a playlist to start shuffling from: of a song that can play, once they are all
+/// loaded. None when its length isn't known.
+fn random_start(pl: &Playlist, songs: Option<&Tracks>) -> Option<usize> {
+    let count = usize::try_from(pl.count).unwrap_or(0);
+    let pick = |n: usize| (n > 0).then(|| (RandomState::new().hash_one(n) % n as u64) as usize);
+    match songs.filter(|t| t.readable && !t.items.is_empty() && t.items.len() >= count) {
+        Some(t) => {
+            let can: Vec<usize> = (0..t.items.len()).filter(|&i| !t.items[i].uri.is_empty()).collect();
+            pick(can.len()).map(|i| can[i])
+        }
+        None => pick(count),
+    }
 }
 
 /// Asks the page to play a playlist.
@@ -748,7 +765,8 @@ fn play(playlist: &str, from: From) {
     let from = match from {
         From::Index(i) => format!("\"offset\":{i}"),
         From::Song(uri) => format!("\"uri\":{}", js(uri)),
-        From::Shuffled => "\"shuffle\":true".to_string(),
+        From::Shuffled(Some(i)) => format!("\"shuffle\":true,\"offset\":{i}"),
+        From::Shuffled(None) => "\"shuffle\":true".to_string(),
     };
     engine::send(format!("{{\"t\":\"play\",\"context\":{},{from}}}", js(playlist)));
 }
@@ -1365,7 +1383,7 @@ fn act(app: &mut App, a: Act) {
         Act::ShuffleAll => {
             if let View::Playlist(i) = app.ui.view {
                 if let Some(pl) = app.ui.playlist(i) {
-                    play(&pl.uri, From::Shuffled);
+                    play(&pl.uri, From::Shuffled(random_start(pl, app.ui.tracks.get(&pl.id))));
                 }
             }
         }

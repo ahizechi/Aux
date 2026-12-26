@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ID, ROLE, STATE_CHECKED, VK, regValue, until } from '../lib/app.mjs';
+import { library } from '../lib/fake-spotify.mjs';
 import { suite } from '../lib/suite.mjs';
 
 const t = suite();
@@ -45,15 +46,53 @@ test('picking a song plays the playlist from that song', async () => {
   await app.waitFor('Song 1.3 by Artist 3, playing');
 });
 
-test('Shuffle play turns shuffle on before the first song', async () => {
-  const app = await signedInWithDevice();
-  await app.press('Playlist 1, 5 songs');
-  await app.press('Shuffle play');
-  await waitPlayback(p => !p.paused, 'playback to start');
-  assert.equal(play().shuffle, true);
-  assert.equal(lastPlay().offset, undefined, 'Spotify picks the first song');
+test('Shuffle play starts on a random song each time, with shuffle on', async () => {
+  t.fake.state.lib = library({ playlists: 1, songs: () => 200 });
+  const app = await t.start({ signedIn: true });
+  await app.press('Playlist 1, 200 songs');
+  await app.waitFor('Song 1.1 by Artist 1');
+  await until(() => t.fake.device, 'the player to register its device with Spotify');
+  const starts = [];
+  for (let i = 0; i < 4; i++) {
+    const before = t.fake.find('PUT', '/v1/me/player/play').length;
+    await app.press('Shuffle play');
+    await until(() => t.fake.find('PUT', '/v1/me/player/play').length > before && play(), 'playback to start');
+    starts.push(play().index);
+    assert.equal(play().shuffle, true);
+  }
+  assert.ok(new Set(starts).size > 1, `started at songs ${starts}`);
   const shuffle = await until(async () => { const c = await app.control(ID.shuffle); return c && (c.state & STATE_CHECKED) && c; }, 'Shuffle to show as on');
   assert.equal(shuffle.role, ROLE.check);
+});
+
+test('Shuffle play turns shuffle on again when Spotify starts the playlist without it', async () => {
+  const app = await signedInWithDevice();
+  t.fake.state.losesShuffle = 1;
+  await app.press('Playlist 1, 5 songs');
+  await app.press('Shuffle play');
+  await waitPlayback(p => p.shuffle, 'shuffle to be on');
+  await until(async () => (await app.control(ID.shuffle)).state & STATE_CHECKED, 'Shuffle to show as on');
+});
+
+test('Shuffle play never starts on a song that can’t play', async () => {
+  t.fake.state.lib = library({ playlists: 1, songs: () => 40 });
+  t.fake.state.lib.tracks.pl0000.forEach((s, i) => { if (i !== 23) s.uri = ''; });
+  const app = await t.start({ signedIn: true });
+  await app.press('Playlist 1, 40 songs');
+  await until(() => t.fake.device, 'the player to register its device with Spotify');
+  await app.waitFor('Shuffle play');
+  await until(() => t.fake.find('GET', '/v1/playlists/pl0000/items').length, 'the songs to load');
+  await new Promise(r => setTimeout(r, 500));
+  await app.press('Shuffle play');
+  await waitPlayback(p => p.index === 23, 'the one song that can play');
+});
+
+test('Shuffle play moves off the first song of a playlist whose length Spotify doesn’t give', async () => {
+  t.fake.state.lib.lists[1].total = null;
+  const app = await signedInWithDevice();
+  await app.press('Playlist 2');
+  await app.press('Shuffle play');
+  await waitPlayback(p => p.list === 'pl0001' && p.shuffle && p.index > 0, 'another song than the first');
 });
 
 test('pause, play, next, previous, shuffle and repeat reach Spotify and the flyout shows its state', async () => {
