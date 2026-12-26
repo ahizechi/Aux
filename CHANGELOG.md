@@ -4,6 +4,8 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 ### Added
 
 - Liked Songs: your liked songs are at the top of your playlists, and play and shuffle like one. The first time you
