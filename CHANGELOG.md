@@ -4,6 +4,8 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-26
+
 ### Changed
 
 - Liked Songs shows that Aux is waiting for your browser while you allow it there, and says so when you have no liked
