@@ -4,6 +4,11 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Changed
+
+- Every update now installs by itself in the background, not only important ones. Aux still waits until nothing is
+  playing and its panel is closed before it restarts.
+
 ## [0.3.3] - 2026-12-23
 
 ### Changed

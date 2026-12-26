@@ -85,8 +85,8 @@ web, and they show up in Aux.
 
 ## Updates
 
-Aux checks for new versions in the background and installs important updates by itself, restarting when nothing is
-playing. To get the newest version any time, open **Settings** and click the version number.
+Aux updates itself. It checks for a new version every 10 minutes, installs it in the background and restarts when nothing
+is playing. To check straight away, open **Settings** and click the version number.
 
 ## Privacy
 

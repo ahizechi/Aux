@@ -14,7 +14,8 @@ import { suite } from '../lib/suite.mjs';
 
 const t = suite();
 const NEW = '9.9.0';
-const MINIMUM = '0'.repeat(64) + ' *minimum-version '; // update.rs MINIMUM_LINE
+/// The list's second line, as release.ps1 writes it for copies up to 0.3.3.
+const FOR_OLDER = `${'0'.repeat(64)} *minimum-version ${NEW}\n`;
 
 /// A signing key: the private half, and the public half as Aux reads it (base64 of a
 /// BCRYPT_ECCKEY_BLOB: "ECS1", key length 32, then X and Y).
@@ -40,7 +41,8 @@ function withVersion(version) {
 }
 
 /// An installed copy in a temp folder and a feed offering release NEW, its list signed by `signer`.
-function setUp({ signer, mandatory = false }) {
+/// `forOlder`: whether the list has the line that copies up to 0.3.3 need to update by themselves.
+function setUp({ signer, forOlder = true }) {
   const dir = mkdtempSync(join(tmpdir(), 'aux-update-'));
   const install = join(dir, 'install'), feed = join(dir, 'feed');
   mkdirSync(install);
@@ -51,7 +53,7 @@ function setUp({ signer, mandatory = false }) {
   const release = withVersion(NEW);
   writeFileSync(join(feed, name), release);
   writeFileSync(join(feed, 'latest.json'), JSON.stringify({ tag_name: 'v' + NEW }));
-  const sums = Buffer.from(`${createHash('sha256').update(release).digest('hex')} *${name}\n` + (mandatory ? `${MINIMUM}${NEW}\n` : ''));
+  const sums = Buffer.from(`${createHash('sha256').update(release).digest('hex')} *${name}\n` + (forOlder ? FOR_OLDER : ''));
   writeFileSync(join(feed, 'SHA256SUMS.txt'), sums);
   writeFileSync(join(feed, 'SHA256SUMS.txt.sig'), sign('sha256', sums, { key: signer.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64') + '\n');
   const env = { AUX_INSTALL_DIR: install, AUX_START_MENU: join(dir, 'Start Menu'), AUX_UPDATE_FEED: feed };
@@ -119,9 +121,9 @@ test('a release signed with a key Aux doesn’t trust is refused, and the instal
   }
 });
 
-test('a mandatory release installs itself in the background, with no click', async () => {
+test('any newer release installs itself in the background, with no click', async () => {
   const key = makeKey();
-  const { dir, exe, env } = setUp({ signer: key, mandatory: true });
+  const { dir, exe, env } = setUp({ signer: key, forOlder: false });
   try {
     const app = await t.start({ exe, env: { ...env, AUX_UPDATE_KEY: key.public } });
     // The first background check is 30 s after start.

@@ -1,7 +1,6 @@
-//! Self-updates of the installed copy: a background check every 10 minutes installs only a
-//! release made mandatory, a click on the version in Settings installs any newer one, and the app
-//! restarts into what was installed once it is free (nothing playing and the flyout closed), or
-//! straight away when the click asked for it.
+//! Self-updates of the installed copy: a check every 10 minutes installs any newer release, a click
+//! on the version in Settings checks straight away, and the app restarts into what was installed once
+//! it is free (nothing playing and the flyout closed), or straight away when the click asked for it.
 
 use std::sync::Mutex;
 
@@ -19,18 +18,9 @@ const T_RESTART_UPDATE: usize = 21;
 /// How often a waiting restart looks again whether the app is free (milliseconds).
 const RESTART_POLL: u32 = 5000;
 
-/// What an update check found.
-pub enum Found {
-    /// Nothing newer.
-    Nothing,
-    /// A newer release this copy isn't required to install; only asking installs it.
-    Optional,
-    /// A release now in place on disk.
-    Installed(update::Version),
-}
-
-/// The worker's result, collected on the UI thread (WM_UPDATED).
-static DONE: Mutex<Option<Result<Found, String>>> = Mutex::new(None);
+/// The worker's result (the version now in place on disk, or None with nothing newer), collected on
+/// the UI thread (WM_UPDATED).
+static DONE: Mutex<Option<Result<Option<update::Version>, String>>> = Mutex::new(None);
 
 /// The update state the app keeps.
 #[derive(Default)]
@@ -50,10 +40,8 @@ pub fn offered() -> bool {
     install::enabled() && install::is_installed()
 }
 
-/// Looks for a newer release on a worker thread and, when this copy should take it, downloads,
-/// verifies and swaps it in. `asked`: the user clicked the version in Settings, which installs any
-/// newer release and shows how it went. Otherwise (the regular background check) only a release
-/// whose signed list sets a minimum version above this one is installed.
+/// Looks for a newer release on a worker thread and downloads, verifies and swaps it in. `asked`: the
+/// user clicked the version in Settings, which shows how it went.
 pub fn start(app: &mut App, asked: bool) {
     if app.ui.updates == Updates::Off {
         return;
@@ -72,19 +60,9 @@ pub fn start(app: &mut App, asked: bool) {
     let main = app.main.0 as usize;
     std::thread::spawn(move || {
         let result = (|| {
-            let Some(latest) = update::latest_version()?.filter(|v| *v > after) else { return Ok(Found::Nothing) };
-            let bytes = if asked {
-                update::download_release(latest)?
-            } else {
-                // The executable is downloaded only once the signed list says this copy must update.
-                let sums = update::signed_sums(latest)?;
-                if !update::signed_minimum(&sums).is_some_and(|m| after < m) {
-                    return Ok(Found::Optional);
-                }
-                update::download(latest, &sums)?
-            };
-            update::replace(&exe, &bytes, latest)?;
-            Ok(Found::Installed(latest))
+            let Some(latest) = update::latest_version()?.filter(|v| *v > after) else { return Ok(None) };
+            update::replace(&exe, &update::download_release(latest)?, latest)?;
+            Ok(Some(latest))
         })();
         *DONE.lock().unwrap() = Some(result);
         unsafe {
@@ -100,11 +78,8 @@ pub fn on_done(app: &mut App) {
     let asked = std::mem::take(&mut app.update.asked);
     match result {
         Ok(found) => {
-            match found {
-                Found::Installed(v) => app.update.installed = Some(v),
-                // The click came while a background check was running: check again, as asked.
-                Found::Optional if asked => return start(app, true),
-                Found::Optional | Found::Nothing => {}
+            if found.is_some() {
+                app.update.installed = found;
             }
             if app.update.installed.is_some() {
                 app.update.restart_asked |= asked;
