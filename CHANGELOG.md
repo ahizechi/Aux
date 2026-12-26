@@ -4,6 +4,11 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- Liked Songs: your liked songs are at the top of your playlists, and play and shuffle like one. The first time you
+  open them, your browser may ask whether Aux may see them; they play without that too.
+
 ### Changed
 
 - Every update now installs by itself in the background, not only important ones. Aux still waits until nothing is

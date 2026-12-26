@@ -45,6 +45,8 @@ const SLOT: f32 = 28.0;
 const TEXT_X: f32 = EDGE + SLOT + 10.0;
 /// Icons in controls.
 const ICON: f32 = 16.0;
+/// The button that asks to list Liked Songs.
+const ALLOW: &str = "Allow in browser";
 /// Corners: covers, tick boxes and swatches; buttons and rows; and what floats above the rest.
 const R_SMALL: f32 = 4.0;
 const R_CTRL: f32 = 6.0;
@@ -88,6 +90,8 @@ pub enum Act {
     /// Settings: media keys.
     MediaKeys,
     SignOut,
+    /// Liked Songs: asks in the browser to let Aux list them.
+    AllowLiked,
     /// Settings: the version, which checks for an update (and installs it).
     CheckUpdates,
     Quit,
@@ -136,6 +140,7 @@ impl Act {
             Act::CheckUpdates => 21,
             Act::Quit => 22,
             Act::AddSong => 23,
+            Act::AllowLiked => 24,
         }
     }
 }
@@ -199,6 +204,11 @@ pub struct Playlist {
     pub snapshot: String,
 }
 
+/// Whether a playlist address is the user's Liked Songs, which plays like a playlist but isn't one.
+pub fn is_liked(uri: &str) -> bool {
+    uri.starts_with("spotify:user:") && uri.ends_with(":collection")
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Track {
     pub name: String,
@@ -212,6 +222,8 @@ pub struct Tracks {
     pub items: Vec<Track>,
     pub readable: bool,
     pub loading: bool,
+    /// The sign-in may not list them (Liked Songs, before that was asked for): offers to ask.
+    pub ask: bool,
     pub msg: Option<String>,
 }
 
@@ -555,6 +567,7 @@ impl Ui {
                 }
                 (name, Button, None)
             }
+            Act::AllowLiked => (s(ALLOW), Button, None),
             Act::Back => (s("Back"), Button, None),
             // Not "Play": the player's own button has that name.
             Act::PlayAll => (s("Play playlist"), Button, None),
@@ -1006,7 +1019,9 @@ impl Ui {
                 None => {
                     p.fill(cover, R_SMALL, t.track, 1.0);
                     // No cover at all (an empty playlist), rather than one still on its way.
-                    if pl.img.is_empty() {
+                    if is_liked(&pl.uri) {
+                        p.icon(Icon::Heart, cover.left + SLOT / 2.0, y + ROW / 2.0, ICON, t.muted);
+                    } else if pl.img.is_empty() {
                         p.icon(Icon::Note, cover.left + SLOT / 2.0, y + ROW / 2.0, 14.0, t.faint);
                     }
                 }
@@ -1046,6 +1061,13 @@ impl Ui {
         };
         if tracks.loading {
             self.skeleton(p, t, top, bottom, true);
+            return;
+        }
+        if tracks.ask {
+            let msg = "Spotify needs your OK to show Aux your liked songs. You can play them without it.";
+            self.note(p, t, msg, top);
+            let y = top + 14.0 + p.g.measure(msg, Font::Body, WIDTH - EDGE * 2.0).1.ceil() + 14.0;
+            self.outlined(p, t, rect(EDGE, y, Self::outlined_w(p, ALLOW), CTRL), ALLOW, Font::Label, Act::AllowLiked);
             return;
         }
         if !tracks.readable || tracks.items.is_empty() {

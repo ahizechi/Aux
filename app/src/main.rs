@@ -523,7 +523,7 @@ fn hover_at_cursor(app: &mut App) {
 /// Asks for a playlist's songs unless they are loaded or loading.
 fn load_tracks(app: &mut App, i: usize) {
     let Some(pl) = app.ui.playlist(i).cloned() else { return };
-    let stale = app.ui.tracks.get(&pl.id).is_none_or(|t| !t.loading && (t.msg.is_some() || !t.readable && pl.own));
+    let stale = app.ui.tracks.get(&pl.id).is_none_or(|t| !t.loading && (t.msg.is_some() || t.ask || !t.readable && pl.own));
     if stale {
         app.ui.tracks.insert(pl.id.clone(), Tracks { loading: true, ..Default::default() });
         engine::send(format!("{{\"t\":\"tracks\",\"id\":{}}}", js(&pl.id)));
@@ -1000,10 +1000,13 @@ fn on_engine(app: &mut App, raw: &str) {
             if !url.starts_with("https://accounts.spotify.com/authorize?") {
                 return;
             }
-            if v.get("add").and_then(Value::bool) != Some(true) {
-                auth::provide_url(&url);
-            } else if auth::begin_adding(app.main, WM_AUTH, &store::client_id(), &url) {
-                toast(app, "Allow adding songs in your browser");
+            let (more, msg) = match text(&v, "more").as_str() {
+                "add" => (auth::More::AddSongs, "Allow adding songs in your browser"),
+                "liked" => (auth::More::LikedSongs, "Allow liked songs in your browser"),
+                _ => return auth::provide_url(&url),
+            };
+            if auth::begin_more(app.main, WM_AUTH, &store::client_id(), &url, more) {
+                toast(app, msg);
                 open_in_browser(&url);
             } else {
                 toast(app, format!("Another program is using {}.", auth::ADDR));
@@ -1110,7 +1113,8 @@ fn on_engine(app: &mut App, raw: &str) {
                 .collect();
             let msg = v.get("msg").and_then(Value::str).map(str::to_string);
             let readable = v.get("readable").and_then(Value::bool).unwrap_or(false);
-            app.ui.tracks.insert(id, Tracks { items, readable, loading: false, msg });
+            let ask = v.get("ask").and_then(Value::bool).unwrap_or(false);
+            app.ui.tracks.insert(id, Tracks { items, readable, loading: false, ask, msg });
             invalidate(app.panel);
         }
         "state" => {
@@ -1317,6 +1321,7 @@ fn act(app: &mut App, a: Act) {
             engine::send(format!("{{\"t\":\"repeat\",\"mode\":{mode}}}"));
         }
         Act::VolumeMenu => app.ui.vol_open = !app.ui.vol_open,
+        Act::AllowLiked => engine::send("{\"t\":\"liked\"}".into()),
         Act::AddSong if !app.ui.adding => {
             if let Some(pl) = app.ui.add_to() {
                 engine::send(format!(
@@ -1419,8 +1424,15 @@ fn act(app: &mut App, a: Act) {
         Act::Track(j) => {
             if let View::Playlist(i) = app.ui.view {
                 if let Some(pl) = app.ui.playlist(i).cloned() {
-                    play(&pl.uri, From::Index(j));
-                    if let Some(tr) = app.ui.tracks.get(&pl.id).and_then(|t| t.items.get(j)).cloned() {
+                    let tr = app.ui.tracks.get(&pl.id).and_then(|t| t.items.get(j)).cloned();
+                    // A newly liked song goes to the top and moves the others down, but each is in
+                    // there once. A playlist may have a song twice, so there its place counts.
+                    let from = match &tr {
+                        Some(tr) if panel::is_liked(&pl.uri) => From::Song(&tr.uri),
+                        _ => From::Index(j),
+                    };
+                    play(&pl.uri, from);
+                    if let Some(tr) = tr {
                         show_playing(app, &pl.uri, &tr);
                     }
                 }

@@ -77,9 +77,15 @@ export function library({ playlists = 3, songs = () => 5, names } = {}) {
   return { lists, tracks };
 }
 
-/// What a sign-in from before Aux could add songs allows (0.2.5 and older).
+/// `n` liked songs, newest first as Spotify lists them.
+export const likedSongs = n => Array.from({ length: n }, (_, j) => ({
+  name: `Liked ${j + 1}`, uri: `spotify:track:liked${j}`, duration_ms: 180_000 + j * 1000, artists: [{ name: `Singer ${j + 1}` }],
+  album: { name: 'Various', images: [{ url: 'https://i.scdn.co/image/c7', width: 300, height: 300 }] },
+}));
+
+/// What a sign-in from before Aux could add songs or list the liked ones allows (0.2.5 and older).
 export const OLD_SCOPE = 'streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative';
-export const SCOPE = OLD_SCOPE + ' playlist-modify-public playlist-modify-private';
+export const SCOPE = OLD_SCOPE + ' playlist-modify-public playlist-modify-private user-library-read';
 
 export async function startFakeSpotify({ certDir, clientId }) {
   const { key, cert, spkiHash } = certificate(certDir);
@@ -87,6 +93,10 @@ export async function startFakeSpotify({ certDir, clientId }) {
     clientId,
     user: { id: 'e2e-user', display_name: 'E2E Listener', product: 'premium' },
     lib: library(),
+    /// The user's Liked Songs, which isn't one of their playlists.
+    liked: [],
+    /// How many of the next lists to start lose shuffle, as the real one did now and then (seen 2026-12-26).
+    losesShuffle: 0,
     codes: new Map(),
     access: new Set(),
     refresh: new Map(),
@@ -120,9 +130,10 @@ export async function startFakeSpotify({ certDir, clientId }) {
     fail(method, path, status, { body, headers, times = 1 } = {}) { s.faults.push({ method, path, status, body, headers, times }); },
     /// Holds the next matching request until the returned function is called: its answer, worked
     /// out at once, or with `arrives` the request itself, as if it were still on its way.
-    hold(method, path, { arrives = false } = {}) {
+    /// With `offset`, only the page that starts there.
+    hold(method, path, { arrives = false, offset } = {}) {
       let release;
-      s.holds.push({ method, path, arrives, until: new Promise(r => { release = r; }) });
+      s.holds.push({ method, path, arrives, offset, until: new Promise(r => { release = r; }) });
       return release;
     },
     /// How long the player takes to make each of the next shuffle and repeat changes, in ms.
@@ -145,6 +156,10 @@ export async function startFakeSpotify({ certDir, clientId }) {
     },
   };
 
+  const songsOf = list => list === 'liked' ? s.liked : s.lib.tracks[list];
+  const likedUri = () => `spotify:user:${s.user.id}:collection`;
+  const contextOf = list => list === 'liked' ? likedUri() : 'spotify:playlist:' + list;
+
   function position() {
     const p = s.play;
     if (!p) return 0;
@@ -153,7 +168,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
 
   function current() {
     const p = s.play;
-    return p && (p.extra ?? s.lib.tracks[p.list][p.index]);
+    return p && (p.extra ?? songsOf(p.list)[p.index]);
   }
 
   function sdkState() {
@@ -162,7 +177,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
     return {
       paused: p.paused, position: position(), duration: tr.duration_ms, shuffle: p.shuffle,
       repeat_mode: ['off', 'context', 'track'].indexOf(p.repeat), timestamp: Date.now(),
-      context: { uri: p.context !== undefined ? p.context : p.extra && !s.afterNamesPlaylist ? null : 'spotify:playlist:' + p.list, metadata: {} },
+      context: { uri: p.context !== undefined ? p.context : p.extra && !s.afterNamesPlaylist ? null : contextOf(p.list), metadata: {} },
       track_window: { current_track: { ...tr, id: tr.uri.split(':').pop(), type: 'track' }, previous_tracks: [], next_tracks: [] },
     };
   }
@@ -178,14 +193,14 @@ export async function startFakeSpotify({ certDir, clientId }) {
   function setPos(ms) { const p = s.play; p.pos = Math.max(0, Math.min(ms, p.duration())); p.at = Date.now(); }
 
   function startPlayback(device, list, index) {
-    const tracks = s.lib.tracks[list];
+    const tracks = songsOf(list);
     s.play = { device, list, index: Math.max(0, Math.min(index, tracks.length - 1)), pos: 0, at: Date.now(), paused: false,
-      shuffle: s.play?.shuffle ?? s.pendingShuffle ?? false, repeat: s.play?.repeat ?? 'off', duration: () => current()?.duration_ms ?? 0 };
+      shuffle: s.losesShuffle-- > 0 ? false : s.play?.shuffle ?? s.pendingShuffle ?? false, repeat: s.play?.repeat ?? 'off', duration: () => current()?.duration_ms ?? 0 };
     push();
   }
 
   function skip(step) {
-    const p = s.play, n = s.lib.tracks[p.list].length;
+    const p = s.play, n = songsOf(p.list).length;
     let i = p.index + step;
     if (p.extra && step < 0) { p.extra = null; i = p.index; }
     else if (p.extra || (i >= n && p.repeat === 'off' && s.after.length)) {
@@ -223,7 +238,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
     if (req.method === 'OPTIONS') {
       return send(res, 204, '', { 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Max-Age': '600' });
     }
-    const hold = s.holds.findIndex(h => h.method === req.method && h.path === url.pathname);
+    const hold = s.holds.findIndex(h => h.method === req.method && h.path === url.pathname && (h.offset === undefined || h.offset === Number(q.offset || 0)));
     if (hold >= 0) {
       const h = s.holds.splice(hold, 1)[0];
       if (h.arrives) await h.until; else res.held = h.until;
@@ -296,6 +311,8 @@ export async function startFakeSpotify({ certDir, clientId }) {
     return m && s.access.has(m[1]);
   }
 
+  const scopeOf = req => s.scopes.get(/^Bearer (.+)$/.exec(req.headers.authorization)[1]) || '';
+
   function api(req, res, url, q, body) {
     if (!authorized(req)) return apiError(res, 401, 'Invalid access token');
     const p = url.pathname.replace(/^\/v1\//, '');
@@ -307,8 +324,13 @@ export async function startFakeSpotify({ certDir, clientId }) {
     if (req.method === 'GET' && p === 'me/playlists') {
       const items = s.lib.lists.map(l => ({ id: l.id, uri: l.uri, name: l.name, owner: { id: l.own ? s.user.id : 'someone-else' },
         images: [{ url: `https://i.scdn.co/image/c${Number(l.id.slice(2))}`, width: 300, height: 300 }],
-        items: { total: l.total, href: '' }, snapshot_id: `${l.id}-v${l.version}` }));
+        items: l.total === null ? undefined : { total: l.total, href: '' }, snapshot_id: `${l.id}-v${l.version}` }));
       return send(res, 200, page(items, offset, Math.min(limit, 50), 'me/playlists'));
+    }
+    if (req.method === 'GET' && p === 'me/tracks') {
+      if (!scopeOf(req).includes('user-library-read')) return apiError(res, 403, 'Insufficient client scope');
+      if (Number(q.limit) > 50) return apiError(res, 400, 'Invalid limit');
+      return send(res, 200, page(s.liked.map(t => ({ added_at: '2026-01-01T00:00:00Z', track: t })), offset, limit, 'me/tracks'));
     }
     let m = /^playlists\/([^/]+)\/(items|tracks)$/.exec(p);
     if (req.method === 'GET' && m) {
@@ -322,8 +344,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
     }
     if (req.method === 'POST' && m && m[2] === 'items') {
       const list = s.lib.lists.find(l => l.id === m[1]);
-      const scope = s.scopes.get(/^Bearer (.+)$/.exec(req.headers.authorization)[1]) || '';
-      if (!scope.includes('playlist-modify-private')) return apiError(res, 403, 'Insufficient client scope');
+      if (!scopeOf(req).includes('playlist-modify-private')) return apiError(res, 403, 'Insufficient client scope');
       if (!list?.own) return apiError(res, 403, 'Forbidden');
       // Like Spotify, it adds a song again if asked to.
       for (const uri of json().uris) {
@@ -334,13 +355,13 @@ export async function startFakeSpotify({ certDir, clientId }) {
     }
     if (req.method === 'PUT' && p === 'me/player/play') {
       if (!deviceOk(q.device_id)) return apiError(res, 404, 'Device not found');
-      const b = json(), id = (b.context_uri || '').replace('spotify:playlist:', '');
-      const tracks = s.lib.tracks[id];
+      const b = json(), id = b.context_uri === likedUri() ? 'liked' : (b.context_uri || '').replace('spotify:playlist:', '');
+      const tracks = songsOf(id);
       if (!tracks) return apiError(res, 400, 'Invalid context uri');
+      // Without an offset the real one starts at the first song, shuffle or not (seen 2026-12-26).
       let index = 0;
       if (b.offset?.uri) index = Math.max(0, tracks.findIndex(t => t.uri === b.offset.uri));
       else if (b.offset?.position >= 0) index = b.offset.position;
-      else if (s.play?.shuffle ?? s.pendingShuffle) index = tracks.length - 1;
       startPlayback(q.device_id, id, index);
       return send(res, 204, '');
     }

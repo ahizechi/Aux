@@ -83,17 +83,20 @@ pub struct Shown {
     pub title: String,
     pub sub: String,
     pub img: String,
+    /// The last playlist is Liked Songs: a heart stands for the cover it doesn't have.
+    pub liked: bool,
 }
 
 /// What to show for the player's state, the last playlist and whether there is a sign-in.
 pub fn shown(now: &Playing, last: Option<&LastPlayed>, signed_out: bool) -> Shown {
     if now.active && !now.name.is_empty() {
         let sub = if now.artists.is_empty() { "Spotify".to_string() } else { now.artists.clone() };
-        return Shown { mode: Mode::Song, title: now.name.clone(), sub, img: now.img.clone() };
+        return Shown { mode: Mode::Song, title: now.name.clone(), sub, img: now.img.clone(), liked: false };
     }
     match last {
         Some(l) if !signed_out => {
-            Shown { mode: Mode::Resume, title: l.name.clone(), sub: "Last played".to_string(), img: l.img.clone() }
+            let liked = crate::panel::is_liked(&l.uri);
+            Shown { mode: Mode::Resume, title: l.name.clone(), sub: "Last played".to_string(), img: l.img.clone(), liked }
         }
         _ => Shown {
             mode: Mode::Idle,
@@ -141,6 +144,7 @@ pub struct Band {
     pub hover: Option<Hit>,
     /// What the last drawing showed (and so which buttons it has).
     mode: Mode,
+    liked: bool,
     press: Option<(POINT, i32, Hit)>,
     pub dragging: bool,
     /// Let go and gliding into place: from where (taskbar pixels), and since when. To `want`.
@@ -215,6 +219,7 @@ impl Band {
                 scale: 1.0,
                 hover: None,
                 mode: Mode::Idle,
+                liked: false,
                 press: None,
                 dragging: false,
                 glide: None,
@@ -451,6 +456,7 @@ impl Band {
         let h = (tray.bottom - tray.top).max(1);
         // A fixed width for each mode, so the widget keeps its place as songs change.
         self.mode = shown.mode;
+        self.liked = shown.liked;
         let w_dip = width(self.mode, style.text);
         let w = (w_dip * s).round() as i32;
         if self.want.is_none() {
@@ -604,7 +610,7 @@ impl Band {
             }
             if let Ok(p) = Paint::new(rt, g) {
                 let cover = self.cover.as_ref().filter(|(u, _)| u == url).map(|(_, b)| b);
-                let look = Look { style, mode: self.mode, hover: self.hover, pressed: self.press.map(|(_, _, h)| h), dragging: self.dragging || self.glide.is_some() };
+                let look = Look { style, mode: self.mode, liked: self.liked, hover: self.hover, pressed: self.press.map(|(_, _, h)| h), dragging: self.dragging || self.glide.is_some() };
                 paint(&p, &look, now, cover, &shown.title, &shown.sub, w, h);
             }
             if rt.EndDraw(None, None).is_err() {
@@ -725,6 +731,8 @@ pub struct Style {
 pub struct Look {
     pub style: Style,
     pub mode: Mode,
+    /// See `Shown::liked`.
+    pub liked: bool,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     pub dragging: bool,
@@ -799,7 +807,7 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
         Some(bmp) => p.image_a(bmp, art, 4.0, if look.mode == Mode::Song && now.paused { 0.6 } else { 1.0 }),
         None => {
             p.fill(art, 4.0, ink, slot);
-            p.icon(Icon::Note, art.left + ART / 2.0, cy, 16.0, dim_ink);
+            p.icon(if look.liked { Icon::Heart } else { Icon::Note }, art.left + ART / 2.0, cy, 16.0, dim_ink);
         }
     }
     if look.mode == Mode::Resume {

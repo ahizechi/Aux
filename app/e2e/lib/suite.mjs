@@ -26,6 +26,8 @@ export function suite({ browser: wantBrowser = false, taskbar = false } = {}) {
     await resetProfile(ctx.driver);
     const s = ctx.fake.state;
     s.lib = library();
+    s.liked = [];
+    s.losesShuffle = 0;
     s.user.product = 'premium';
     s.authorize = 'allow';
     s.scope = SCOPE;

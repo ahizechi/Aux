@@ -67,6 +67,8 @@ was written), and each of them needs Premium. Or they can make their own app the
   The bars icon marks the playlist playing, and the back arrow takes you to your playlists.
 - **Control playback:** the buttons along the bottom are shuffle, previous, play or pause, next and repeat. Click or
   drag the progress bar to jump, and click the speaker for the volume.
+- **Liked Songs:** they come first in the list, and play and shuffle like a playlist. If you signed in before Aux had
+  them, open Liked Songs and click **Allow in browser** to see the songs. You can play them without that.
 - **Add a song to your playlist:** when a playlist of yours ends, Spotify carries on with songs it picks. Click the
   **+** beside the speaker to add the one playing to the end of that playlist. If you signed in before Aux had this
   button, your browser asks once whether Aux may change your playlists.
@@ -80,7 +82,7 @@ was written), and each of them needs Premium. Or they can make their own app the
   - **Startup:** start Aux with Windows.
   - **Media keys:** let Aux take the keyboard's play, pause, next and previous keys.
 
-Aux has no search: it plays the playlists in your library. Make or arrange playlists in Spotify on your phone or the
+Aux has no search: it plays your liked songs and the playlists in your library. Make or arrange playlists in Spotify on your phone or the
 web, and they show up in Aux.
 
 ## Updates

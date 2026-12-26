@@ -61,8 +61,8 @@ struct Session {
     /// The authorization URL, once the player page has built it, and its state.
     url: Option<String>,
     state: Option<String>,
-    /// Asked for by someone already signed in, so Aux may add songs to their playlists.
-    adding: bool,
+    /// What someone already signed in is asked to allow, when it isn't a sign-in.
+    more: Option<More>,
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -112,18 +112,25 @@ pub fn begin(hwnd: HWND, msg: u32, client_id: &str) -> Option<String> {
             std::thread::spawn(move || serve(listener, h, msg));
         }
     }
-    *SESSION.lock().unwrap() = Some(Session { key: key.clone(), client_id: client_id.to_string(), url: None, state: None, adding: false });
+    *SESSION.lock().unwrap() = Some(Session { key: key.clone(), client_id: client_id.to_string(), url: None, state: None, more: None });
     Some(format!("http://{ADDR}/setup?k={key}"))
 }
 
-/// Asks someone already signed in to let Aux add songs: listens for Spotify's redirect from `url`,
+/// What someone already signed in is asked to allow as well.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum More {
+    AddSongs,
+    LikedSongs,
+}
+
+/// Asks someone already signed in to allow `more`: listens for Spotify's redirect from `url`,
 /// which the player page built, without the setup page. False if the port is taken.
-pub fn begin_adding(hwnd: HWND, msg: u32, client_id: &str, url: &str) -> bool {
+pub fn begin_more(hwnd: HWND, msg: u32, client_id: &str, url: &str, more: More) -> bool {
     if begin(hwnd, msg, client_id).is_none() {
         return false;
     }
     if let Some(s) = SESSION.lock().unwrap().as_mut() {
-        s.adding = true;
+        s.more = Some(more);
     }
     provide_url(url);
     true
@@ -246,7 +253,7 @@ fn handle(mut s: TcpStream, h: usize, msg: u32) -> bool {
             false
         }
         "/login" => {
-            let (expected, adding) = SESSION.lock().unwrap().as_ref().map_or((None, false), |x| (x.state.clone(), x.adding));
+            let (expected, more) = SESSION.lock().unwrap().as_ref().map_or((None, None), |x| (x.state.clone(), x.more));
             let r = Redirect { code: query(q, "code"), state: query(q, "state"), error: query(q, "error") };
             // Only the redirect for this sign-in counts; anything else is turned away and the
             // listener keeps waiting.
@@ -254,16 +261,15 @@ fn handle(mut s: TcpStream, h: usize, msg: u32) -> bool {
                 let _ = s.write_all(&status(400));
                 return false;
             }
-            let reply = if adding && r.error.is_empty() && !r.code.is_empty() {
-                note_page("Aux can add songs now", "The song is on its way to your playlist. You can close this tab.")
-            } else if adding {
-                note_page("Nothing was changed", "Press + in Aux on the taskbar to try again.")
-            } else if r.error.is_empty() && !r.code.is_empty() {
-                note_page("You\u{2019}re signed in", "Your playlists are ready in Aux on the taskbar. You can close this tab.")
-            } else if r.error == "access_denied" {
-                note_page("Sign-in was cancelled", "Click Sign in in Aux on the taskbar to try again.")
-            } else {
-                note_page("Sign-in didn\u{2019}t finish", "Go back to Aux on the taskbar and try again.")
+            let allowed = r.error.is_empty() && !r.code.is_empty();
+            let reply = match more {
+                Some(More::AddSongs) if allowed => note_page("Aux can add songs now", "The song is on its way to your playlist. You can close this tab."),
+                Some(More::LikedSongs) if allowed => note_page("Aux can show your liked songs", "They\u{2019}re in Aux on the taskbar. You can close this tab."),
+                Some(More::AddSongs) => note_page("Nothing was changed", "Press + in Aux on the taskbar to try again."),
+                Some(More::LikedSongs) => note_page("Nothing was changed", "Open Liked Songs in Aux on the taskbar to try again."),
+                None if allowed => note_page("You\u{2019}re signed in", "Your playlists are ready in Aux on the taskbar. You can close this tab."),
+                None if r.error == "access_denied" => note_page("Sign-in was cancelled", "Click Sign in in Aux on the taskbar to try again."),
+                None => note_page("Sign-in didn\u{2019}t finish", "Go back to Aux on the taskbar and try again."),
             };
             let _ = s.write_all(reply.as_bytes());
             post(h, msg, Event::Redirect(r));

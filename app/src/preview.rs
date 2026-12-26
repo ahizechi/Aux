@@ -68,6 +68,8 @@ fn cover(c1: u32, c2: u32) -> Img {
     Img { size: n, px, bmp: None, failed: None }
 }
 
+const LIKED_URI: &str = "spotify:user:sample:collection";
+
 fn sample_ui() -> Ui {
     let mut ui = Ui::new(0.6, Flags { startup: true, keys: true, theme: 0, accent: 0, band_text: true }, true);
     ui.status = Status::Ready;
@@ -83,8 +85,10 @@ fn sample_ui() -> Ui {
         })
         .collect();
     ui.playlists = Some(lists);
+    let liked = Playlist { id: "liked".into(), uri: LIKED_URI.into(), name: "Liked Songs".into(), count: 1204, ..Default::default() };
+    ui.playlists.as_mut().unwrap().insert(0, liked);
     ui.plan = String::new();
-    if let Some(l) = ui.playlists.as_mut().and_then(|l| l.get_mut(5)) {
+    if let Some(l) = ui.playlists.as_mut().and_then(|l| l.get_mut(6)) {
         l.img = String::new();
     }
     let items = SONGS
@@ -92,7 +96,7 @@ fn sample_ui() -> Ui {
         .enumerate()
         .map(|(j, &(name, artists, ms))| Track { name: name.into(), artists: artists.into(), uri: format!("spotify:track:t{j}"), ms })
         .collect();
-    ui.tracks.insert("p0".into(), Tracks { items, readable: true, loading: false, msg: None });
+    ui.tracks.insert("p0".into(), Tracks { items, readable: true, loading: false, ..Default::default() });
     ui
 }
 
@@ -174,7 +178,7 @@ type WidgetState<'a> = (Playing, Option<&'a crate::store::LastPlayed>, bool, Opt
 /// The widget in each state, side by side on a strip of taskbar.
 fn widgets(g: &Gfx, dir: &Path, light: bool) -> Result<()> {
     let cell = band::width(band::Mode::Song, true) + 16.0;
-    const N: usize = 12;
+    const N: usize = 13;
     let h = 48.0;
     let bar = if light { Rgb(0xF3F3F3) } else { Rgb(0x202020) };
     let path = dir.join(format!("widget-{}.png", if light { "light" } else { "dark" }));
@@ -185,6 +189,7 @@ fn widgets(g: &Gfx, dir: &Path, light: bool) -> Result<()> {
         img: "sample".into(),
         track: String::new(),
     };
+    let liked = crate::store::LastPlayed { uri: LIKED_URI.into(), name: "Liked Songs".into(), ..Default::default() };
     save(g, cell * N as f32, h, &path, |p| {
         p.fill(gfx::rect(0.0, 0.0, cell * N as f32, h), 0.0, bar, 1.0);
         let bmp = gfx::bitmap(p.rt, img.size, &img.px);
@@ -201,14 +206,15 @@ fn widgets(g: &Gfx, dir: &Path, light: bool) -> Result<()> {
             (Playing::default(), Some(&last), true, None, false, false, true),
             (playing(false), None, false, None, false, false, false),
             (Playing::default(), Some(&last), false, None, false, false, false),
+            (Playing::default(), Some(&liked), false, None, false, false, true),
         ];
         for (i, (now, last, signed_out, hover, pressed, dragging, text)) in states.iter().enumerate() {
             let style = band::Style { light, accent: gfx::ACCENTS[0].0, text: *text };
             let shown = band::shown(now, *last, *signed_out);
-            let look = band::Look { style, mode: shown.mode, hover: *hover, pressed: hover.filter(|_| *pressed), dragging: *dragging };
+            let look = band::Look { style, mode: shown.mode, liked: shown.liked, hover: *hover, pressed: hover.filter(|_| *pressed), dragging: *dragging };
             let w = band::width(shown.mode, *text);
             unsafe { p.rt.SetTransform(&Matrix3x2::translation(8.0 + i as f32 * cell, 0.0)) };
-            band::paint(p, &look, now, bmp.as_ref(), &shown.title, &shown.sub, w, h);
+            band::paint(p, &look, now, bmp.as_ref().filter(|_| !shown.liked), &shown.title, &shown.sub, w, h);
         }
         unsafe { p.rt.SetTransform(&Matrix3x2::identity()) };
     })
@@ -231,7 +237,7 @@ fn bench(g: &Gfx) -> Result<()> {
         let rt = g.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         let t = Theme::new(true, 0);
-        for (name, view) in [("playlists", View::Main), ("songs", View::Playlist(0))] {
+        for (name, view) in [("playlists", View::Main), ("songs", View::Playlist(1))] {
             let mut ui = sample_ui();
             ui.now = playing(false);
             ui.view = view;
@@ -285,7 +291,7 @@ pub fn run(dir: Option<&String>) {
         }));
         results.push(flyout(&g, &dir, "songs", dark, |ui| {
             ui.now = playing(false);
-            ui.view = View::Playlist(0);
+            ui.view = View::Playlist(1);
             ui.hover = Some(if dark { Act::Track(4) } else { Act::PlayAll });
         }));
         results.push(flyout(&g, &dir, "settings", dark, |ui| {
@@ -317,15 +323,22 @@ pub fn run(dir: Option<&String>) {
     results.push(flyout(&g, &dir, "hard", true, hard));
     results.push(flyout(&g, &dir, "hard-songs", false, |ui| {
         hard(ui);
-        ui.view = View::Playlist(0);
+        ui.view = View::Playlist(1);
     }));
     results.push(flyout(&g, &dir, "empty", true, |ui| ui.playlists = Some(Vec::new())));
     results.push(flyout(&g, &dir, "unreadable", false, |ui| {
-        ui.view = View::Playlist(1);
-        let songs = crate::panel::Tracks { items: Vec::new(), readable: false, loading: false, msg: None };
-        let id = ui.playlists.as_ref().map(|l| l[1].id.clone()).unwrap_or_default();
+        ui.view = View::Playlist(2);
+        let songs = crate::panel::Tracks { items: Vec::new(), readable: false, loading: false, ..Default::default() };
+        let id = ui.playlists.as_ref().map(|l| l[2].id.clone()).unwrap_or_default();
         ui.tracks.insert(id, songs);
     }));
+    for dark in [false, true] {
+        results.push(flyout(&g, &dir, "allow-liked", dark, |ui| {
+            ui.view = View::Playlist(0);
+            ui.now = playing(false);
+            ui.tracks.insert("liked".into(), crate::panel::Tracks { ask: true, ..Default::default() });
+        }));
+    }
     results.push(flyout(&g, &dir, "accent-teal", false, |ui| {
         ui.flags.accent = 2;
         ui.now = playing(false);

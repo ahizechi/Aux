@@ -64,9 +64,9 @@ npm test
 ```
 
 They need Node 22 or later, OpenSSL (Git for Windows has it) and Playwright's Chromium build 1243, which
-`npx playwright-core install chromium` downloads if it is missing. A run takes about 50 seconds: `run.mjs` runs the updater's
-tests, which mostly wait for the first background check (30 s after start), at the same time as the
-others, each group as its own test profile. `npm test -- tests/widget.test.mjs` runs just the files named. Set `AUX_E2E_VERBOSE=1` to see the app's log, and
+`npx playwright-core install chromium` downloads if it is missing. A run takes about 50 seconds: `run.mjs` runs three groups at the
+same time, each as its own test profile: the updater's tests, which mostly wait for the first background check (30 s
+after start), those that sign in through the browser, and the others. `npm test -- tests/widget.test.mjs` runs just the files named. Set `AUX_E2E_VERBOSE=1` to see the app's log, and
 `AUX_E2E_EXE` to run the tests on another build of Aux.
 
 They don't cover the media keys (Windows sends key presses only to the desktop on screen) or how Explorer's real

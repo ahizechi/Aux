@@ -153,6 +153,8 @@ pub enum Icon {
     RepeatOne,
     /// The "playing" bars beside a playlist.
     Bars,
+    /// Liked Songs, which has no cover of its own.
+    Heart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -463,6 +465,12 @@ impl<'a> Paint<'a> {
                 line(&[(12.0, 3.0), (12.0, 12.0)], stroke);
                 // From the upper left, round through the bottom, to the upper right.
                 line(&arc(12.0, 12.0, 8.0, 225.0, -45.0), stroke);
+            }
+            Icon::Heart => {
+                // One side, from the point at the foot up and over to the dip; then its mirror.
+                let half = [curve((8.0, 13.5), (4.0, 10.8), (1.5, 8.6), (1.5, 5.9)), curve((1.5, 5.9), (1.5, 3.9), (2.9, 2.5), (4.7, 2.5)), curve((4.7, 2.5), (6.1, 2.5), (7.3, 3.2), (8.0, 4.4))].concat();
+                crisp(&half);
+                crisp(&half.iter().map(|&(x, y)| (16.0 - x, y)).collect::<Vec<_>>());
             }
             Icon::Bars => {
                 // A 14-unit drawing in the design; scaled to match.

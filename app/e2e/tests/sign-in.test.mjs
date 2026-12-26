@@ -41,7 +41,7 @@ test('a new user signs in through the setup page, sees their playlists, and stay
 
   const authorize = t.fake.find('GET', '/authorize').at(-1);
   assert.equal(authorize.query.client_id, CLIENT_ID);
-  for (const scope of ['streaming', 'user-modify-playback-state', 'playlist-read-private', 'playlist-modify-public', 'playlist-modify-private']) {
+  for (const scope of ['streaming', 'user-modify-playback-state', 'playlist-read-private', 'playlist-modify-public', 'playlist-modify-private', 'user-library-read']) {
     assert.ok(authorize.query.scope.split(' ').includes(scope), `scope ${scope} is asked for`);
   }
   // The fake only issues tokens for a matching PKCE verifier, so a token here proves it.
