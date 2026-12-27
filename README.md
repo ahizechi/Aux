@@ -12,15 +12,14 @@ https://github.com/user-attachments/assets/764023ea-187c-4096-8c30-8e4a0e2446d8
 
 <p>
   <img src="docs/images/flyout.png" height="265" alt="The Aux panel: Liked Songs and the playlists with their covers and song counts, and below them the current song with its cover, a progress bar, and shuffle, previous, pause, next and repeat buttons">
-  <img src="docs/images/search.png" height="265" alt="Search in Aux: the box says nemzzz cold, with the songs found listed below by cover, title, artist and length, the first one playing">
-  <img src="docs/images/songs.png" height="265" alt="A playlist opened in Aux: its songs listed by title, artist and length, the first one playing, with play and shuffle icons at the top">
+  <img src="docs/images/search.png" height="265" alt="Search in Aux: the box says nemzzz, with songs from your own playlists listed first and songs from Spotify below them">
+  <img src="docs/images/songs.png" height="265" alt="A playlist opened in Aux: its songs listed by title, artist and length, the first one playing, with search, play and shuffle icons at the top">
   <img src="docs/images/settings.png" height="265" alt="Aux settings: theme, accent colour, tick boxes for Cover colour, Glass, Song title, Startup and Media keys, Sign out, the version, and Quit">
 </p>
 <p>
   <img src="docs/images/cover-colour.png" height="300" alt="Cover colour: the panel in dark red, taken from the cover of the song playing">
   <img src="docs/images/glass.png" height="300" alt="Glass, with Cover colour on: the panel as see-through glass over a sunset picture, with the colours behind it blurred">
 </p>
-<p>Search, Cover colour and Glass arrive with the next release.</p>
 <p>
   <img src="docs/images/widget.png" height="47" alt="The Aux player on the taskbar: the song's cover, title and artist with a progress line, and previous, play and next buttons">
 </p>
@@ -71,9 +70,10 @@ was written), and each of them needs Premium. Or they can make their own app the
 - **Play a playlist:** click it to open it, then click the play or shuffle icon at the top, or click a song.
   Spotify only lists the songs of playlists you made yourself; you can still play or shuffle any other playlist.
   The bars icon marks the playlist playing, and the back arrow takes you to your playlists.
-- **Search:** click the magnifying glass at the top of the panel, or just start typing, to find a song that isn't in
-  your library. Aux shows up to 10 songs from all of Spotify, and the one you pick plays from its album, which carries
-  on after it. Search finds songs only.
+- **Search:** click the magnifying glass at the top of the panel, or just start typing. On your playlists it looks
+  through the songs in Liked Songs and the playlists you made, then all of Spotify. A song of yours plays from its
+  playlist, which carries on after it; a song from Spotify plays from its album. Inside a playlist it looks through
+  just that playlist. Search finds songs by title or artist.
 - **Control playback:** the buttons along the bottom are shuffle, previous, play or pause, next and repeat. Click or
   drag the progress bar to jump, and click the speaker for the volume.
 - **Liked Songs:** they come first in the list, and play and shuffle like a playlist. If you signed in before Aux had
