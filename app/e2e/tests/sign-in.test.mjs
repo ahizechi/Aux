@@ -60,6 +60,20 @@ test('a new user signs in through the setup page, sees their playlists, and stay
   assert.deepEqual(refresh.map(r => [r.grant_type, r.refresh_token, r.client_id]), [['refresh_token', token, CLIENT_ID]]);
 });
 
+test('an address for the browser that would add headers to the reply is refused', async () => {
+  // Spotify's script runs in the player page, so an address from there can't be trusted. It ends up in a
+  // reply's header and is handed to the browser.
+  const app = await t.start({ signedIn: true });
+  await until(() => t.fake.device, 'the player to register');
+  await app.waitFor('Playlist 1, 5 songs');
+  const send = tail => t.fake.sendAsPage({ t: 'authUrl', more: 'liked', url: 'https://accounts.spotify.com/authorize?state=' + tail });
+  for (const tail of ['bad1\r\nSet-Cookie: planted=1', 'bad2" --planted', 'bad3 planted', 'bad4\\planted']) send(tail);
+  // The plain one after them is taken, so the others had arrived and were refused.
+  send('good');
+  await app.waitLog(/setup page https:\/\/accounts\.spotify\.com\/authorize\?state=good/);
+  assert.ok(!app.log.some(l => /state=bad/.test(l)), 'none of the others reached the browser');
+});
+
 test('cancelling on Spotify’s page says so in the browser and in Aux', async () => {
   const app = await t.start();
   t.fake.state.authorize = 'deny';

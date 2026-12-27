@@ -2,15 +2,15 @@
 //! Sizes are in layout units (1/96 inch); the window scales them to the monitor.
 //!
 //! Layout (the approved design, flyout C): a 48-unit header, then the playlists (or a playlist's
-//! songs, or Settings), with the player docked at the bottom.
+//! songs, the search, or Settings), with the player docked at the bottom.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
-use crate::field::Field;
+use crate::field::{plain, Field};
 use crate::gfx::{self, rect, Align, Font, Gfx, Icon, Line, Paint, Rgb, Theme};
 use crate::{glass, look};
 
@@ -20,6 +20,12 @@ const HEADER: f32 = 48.0;
 const INSET: f32 = 6.0;
 const ROW: f32 = 40.0;
 const SONG_ROW: f32 = 44.0;
+/// The line over each group of a search's results.
+const HEAD_ROW: f32 = 30.0;
+/// The fewest characters searched for without Enter.
+pub const SEARCH_MIN: usize = 2;
+/// How many songs from the user's own playlists show above Spotify's, until all are asked for.
+pub const OWN_SHOWN: usize = 3;
 /// The docked player's cover.
 const COVER: f32 = 36.0;
 /// The play button's diameter, and the other controls' square.
@@ -61,6 +67,12 @@ const R_POP: f32 = 8.0;
 const R_SHEET: f32 = 26.0;
 /// How far the list fades out under the header and above the player, on glass.
 const FADE: f32 = 16.0;
+/// The scroll bar: how far in from the right edge it answers the pointer, how wide it is at rest
+/// and in use, and the least height that is easy to take hold of.
+const BAR_ZONE: f32 = 14.0;
+const BAR: f32 = 3.0;
+const BAR_HOT: f32 = 8.0;
+const BAR_MIN: f32 = 32.0;
 /// The scroll step for the wheel and the arrow keys.
 pub const STEP: f32 = ROW;
 
@@ -88,7 +100,11 @@ pub enum Act {
     PlayAll,
     ShuffleAll,
     Track(usize),
-    /// Open the search for songs.
+    /// Play a song a search found in one of the user's own playlists, from that playlist.
+    Own(usize),
+    /// Show every song found in the user's own playlists.
+    AllOwn,
+    /// Open the search: for any song, or in the playlist open for one of its songs.
     Search,
     /// The box the search is typed in.
     SearchBox,
@@ -114,6 +130,8 @@ pub enum Act {
     /// Settings: the version, which checks for an update (and installs it).
     CheckUpdates,
     Quit,
+    /// The list's scroll bar: for the pointer only, the keyboard has the rows.
+    ScrollBar,
 }
 
 impl Act {
@@ -122,11 +140,8 @@ impl Act {
     }
 
     /// A list row: the arrow keys move between these.
-    fn row(self) -> Option<usize> {
-        match self {
-            Act::Playlist(i) | Act::Track(i) => Some(i),
-            _ => None,
-        }
+    fn row(self) -> bool {
+        matches!(self, Act::Playlist(_) | Act::Track(_) | Act::Own(_))
     }
 
     /// The control's id for screen readers (MSAA child id): stable while the list changes.
@@ -134,6 +149,7 @@ impl Act {
         match self {
             Act::Playlist(i) => 100_000 + i as i32,
             Act::Track(i) => 200_000 + i as i32,
+            Act::Own(i) => 300_000 + i as i32,
             Act::Theme(i) => 200 + i as i32,
             Act::Accent(i) => 300 + i as i32,
             Act::SignIn => 1,
@@ -165,6 +181,9 @@ impl Act {
             Act::Search => 27,
             Act::SearchBox => 28,
             Act::ClearSearch => 29,
+            Act::AllOwn => 30,
+            // Not one of the controls: the flyout itself.
+            Act::ScrollBar => 0,
         }
     }
 }
@@ -235,6 +254,31 @@ pub fn is_liked(uri: &str) -> bool {
     uri.starts_with("spotify:user:") && uri.ends_with(":collection")
 }
 
+/// Whether Spotify lists a playlist's songs: the user's own, and Liked Songs.
+fn is_listed(pl: &Playlist) -> bool {
+    pl.own || is_liked(&pl.uri)
+}
+
+/// How many songs a search found, in words.
+fn songs_found(n: usize) -> String {
+    match n {
+        0 => NO_SONGS.into(),
+        1 => "1 song found".into(),
+        _ => format!("{} songs found", thousands(n as u64)),
+    }
+}
+
+/// How well a song answers a search for `query` (as `plain` gives it), best first; None when a word
+/// of it is in neither the name nor the artists.
+fn rank(tr: &Track, query: &str) -> Option<u8> {
+    let name = plain(&tr.name);
+    let artists = plain(&tr.artists);
+    if !query.split_whitespace().all(|w| name.contains(w) || artists.contains(w)) {
+        return None;
+    }
+    Some(if name.starts_with(query) { 0 } else if name.contains(query) { 1 } else { 2 })
+}
+
 /// What a playlist's screen says in place of songs, when it has none to show.
 fn songs_note(pl: &Playlist, tracks: &Tracks) -> Option<String> {
     if tracks.loading || !tracks.ask && tracks.readable && !tracks.items.is_empty() {
@@ -255,6 +299,9 @@ pub struct Track {
     pub artists: String,
     pub uri: String,
     pub ms: u64,
+    /// Its album's cover, where the list shows one: Liked Songs (a playlist's rows have their
+    /// numbers) and the songs a search found.
+    pub img: String,
 }
 
 #[derive(Default)]
@@ -262,6 +309,8 @@ pub struct Tracks {
     pub items: Vec<Track>,
     pub readable: bool,
     pub loading: bool,
+    /// Only the first songs are here, the rest being on their way.
+    pub more: bool,
     /// The sign-in may not list them (Liked Songs, before that was asked for): offers to ask.
     pub ask: bool,
     pub msg: Option<String>,
@@ -272,10 +321,17 @@ pub struct Tracks {
 pub struct Found {
     pub track: Track,
     pub album: String,
-    pub img: String,
 }
 
-/// The search for songs. Kept only while its screen is open.
+/// A song in one of the user's own playlists: the playlist's id and the song's place in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Own {
+    pub list: String,
+    pub at: usize,
+}
+
+/// The search box and what it found: on its own screen any song, and over an open playlist the
+/// songs of that one. Kept only while the box is open.
 #[derive(Default)]
 pub struct Search {
     pub field: Field,
@@ -293,6 +349,13 @@ pub struct Search {
     pub loading: bool,
     pub found: Vec<Found>,
     pub msg: Option<String>,
+    /// What the user's own playlists were looked through for, the songs that have it, and whether
+    /// all of them show.
+    pub looked: String,
+    pub own: Vec<Own>,
+    pub all: bool,
+    /// Over an open playlist: the places of its songs that have what is typed.
+    pub hits: Vec<usize>,
 }
 
 impl Search {
@@ -311,34 +374,50 @@ impl Search {
         self.line(g).map_or(0, |l| l.at(x - TEXT_X + self.shift))
     }
 
-    /// Drops the results, and the answer to a search on its way. Returns the results it had.
-    pub fn forget(&mut self) -> Vec<Found> {
+    /// Drops the results, and the answer to a search on its way.
+    pub fn forget(&mut self) {
         self.number += 1;
         self.asked.clear();
         self.loading = false;
         self.msg = None;
-        std::mem::take(&mut self.found)
+        self.looked.clear();
+        self.own.clear();
+        self.all = false;
+        self.found.clear();
     }
 
     /// Drops the text too.
-    pub fn end(&mut self) -> Vec<Found> {
-        let found = self.forget();
-        *self = Search { number: self.number, ..Default::default() };
-        found
+    pub fn end(&mut self) {
+        *self = Search { number: self.number + 1, ..Default::default() };
     }
 
-    /// What the screen says in place of results, when it has none to show.
+    /// What shows in place of Spotify's songs, when there are none and none are on their way.
     fn note(&self) -> Option<String> {
         if self.msg.is_some() {
             return self.msg.clone();
         }
-        let note = match self.asked.is_empty() {
-            true => "Any song on Spotify, played from its album.",
-            false => "No songs found.",
-        };
-        (!self.loading && self.found.is_empty()).then(|| note.to_string())
+        (!self.asked.is_empty() && !self.loading && self.found.is_empty()).then(|| NO_SONGS.to_string())
+    }
+
+    /// How many of the user's own songs show.
+    fn own_rows(&self) -> usize {
+        if self.all { self.own.len() } else { self.own.len().min(OWN_SHOWN) }
+    }
+
+    /// Where the results' parts start in the list: the user's own songs, the line over Spotify's
+    /// and Spotify's songs.
+    fn parts(&self) -> (f32, f32, f32) {
+        let own = INSET + HEAD_ROW;
+        let line = own + self.own_rows() as f32 * SONG_ROW;
+        (own, line, line + HEAD_ROW)
     }
 }
+
+/// What the search says before anything is typed.
+const SEARCH_HINT: &str = "Songs in your playlists, then any song on Spotify.";
+const SEARCH_THIS: &str = "Search this playlist";
+const SEARCHING: &str = "Searching";
+const NO_SONGS: &str = "No songs found.";
 
 pub struct Playing {
     pub active: bool,
@@ -434,6 +513,10 @@ pub struct Ui {
     pub plan: String,
     pub tracks: HashMap<String, Tracks>,
     pub search: Search,
+    /// The search box is open over the playlist open, for its songs.
+    pub sifting: bool,
+    /// Where that playlist was scrolled to before.
+    pub songs_scroll: f32,
     pub now: Playing,
     /// The last playlist played (its URI), which songs Spotify adds after it can go into.
     pub home: String,
@@ -443,6 +526,8 @@ pub struct Ui {
     pub muted_from: Option<f32>,
     /// The volume pop-up is open.
     pub vol_open: bool,
+    /// The scroll bar is held, this far down from its top.
+    pub grab: Option<f32>,
     pub view: View,
     pub flags: Flags,
     pub scroll: f32,
@@ -501,12 +586,15 @@ impl Ui {
             plan: String::new(),
             tracks: HashMap::new(),
             search: Search::default(),
+            sifting: false,
+            songs_scroll: 0.0,
             now: Playing::default(),
             home: String::new(),
             adding: false,
             volume,
             muted_from: None,
             vol_open: false,
+            grab: None,
             view: View::Main,
             flags,
             scroll: 0.0,
@@ -560,6 +648,7 @@ impl Ui {
         // The volume pop-up covers the list: only its own controls answer under it.
         let from = match self.pop {
             Some((r, from)) if inside(&r) => from,
+            _ if self.over_bar(x, y) => return Some(Act::ScrollBar),
             _ => 0,
         };
         self.hits[from..].iter().rev().find(|(r, _)| inside(r)).map(|(_, a)| *a)
@@ -581,11 +670,11 @@ impl Ui {
         let mut order: Vec<Act> = Vec::new();
         for &(_, a) in self.reachable() {
             // One stop for the list: the focused row, else the first row drawn.
-            if a.row().is_some() {
-                if order.iter().any(|o| o.row().is_some()) {
+            if a.row() {
+                if order.iter().any(|o| o.row()) {
                     continue;
                 }
-                let here = self.focus.filter(|f| f.row().is_some() && self.hits.iter().any(|h| h.1 == *f));
+                let here = self.focus.filter(|f| f.row() && self.hits.iter().any(|h| h.1 == *f));
                 order.push(here.unwrap_or(a));
             } else {
                 order.push(a);
@@ -607,29 +696,44 @@ impl Ui {
         self.reveal_focus();
     }
 
-    /// Up and Down on a list row: the row above or below (skipping songs that can't play).
-    /// False when the focus isn't on a row.
-    pub fn move_row(&mut self, up: bool) -> bool {
-        let Some(a) = self.focus else { return false };
-        let Some(i) = a.row() else { return false };
-        self.keyboard = true;
-        let next = match (a, self.view) {
-            (Act::Playlist(_), _) => {
-                let n = self.playlists.as_ref().map_or(0, |l| l.len());
-                if up { i.checked_sub(1) } else { Some(i + 1).filter(|&j| j < n) }.map(Act::Playlist)
+    /// The rows of the list that can be picked, top to bottom.
+    fn rows(&self) -> Vec<Act> {
+        let playable = |t: &Track| !t.uri.is_empty();
+        match self.view {
+            View::Main => (0..self.playlists.as_ref().map_or(0, |l| l.len())).map(Act::Playlist).collect(),
+            View::Playlist(_) => (0..self.song_rows()).map(|r| self.song_at(r)).filter(|&j| self.song(j).is_some_and(|s| playable(s.0))).map(Act::Track).collect(),
+            View::Search => {
+                let s = &self.search;
+                let found = s.found.iter().enumerate().filter(|(_, f)| playable(&f.track));
+                (0..s.own_rows()).map(Act::Own).chain(found.map(|(j, _)| Act::Track(j))).collect()
             }
-            (Act::Track(_), View::Playlist(p)) => {
-                let id = self.playlist(p).map(|x| x.id.clone()).unwrap_or_default();
-                let items = self.tracks.get(&id).map(|t| t.items.as_slice()).unwrap_or(&[]);
-                let playable = |j: &usize| items.get(*j).is_some_and(|t| !t.uri.is_empty());
-                if up { (0..i).rev().find(playable) } else { (i + 1..items.len()).find(playable) }.map(Act::Track)
-            }
-            (Act::Track(_), View::Search) => {
-                let playable = |j: &usize| !self.search.found[*j].track.uri.is_empty();
-                let n = self.search.found.len();
-                if up { (0..i.min(n)).rev().find(playable) } else { (i + 1..n).find(playable) }.map(Act::Track).or(up.then_some(Act::SearchBox))
-            }
+            View::Settings => Vec::new(),
+        }
+    }
+
+    /// Where a row is in the list, and its height.
+    fn row_place(&self, a: Act) -> Option<(f32, f32)> {
+        let nth = |n: usize| (INSET + n as f32 * SONG_ROW, SONG_ROW);
+        match (a, self.view) {
+            (Act::Playlist(i), _) => Some((INSET + i as f32 * ROW, ROW)),
+            (Act::Own(j), _) => Some((self.search.parts().0 + j as f32 * SONG_ROW, SONG_ROW)),
+            (Act::Track(j), View::Search) => Some((self.search.parts().2 + j as f32 * SONG_ROW, SONG_ROW)),
+            (Act::Track(j), _) if self.sifted() => self.search.hits.iter().position(|&h| h == j).map(nth),
+            (Act::Track(j), _) => Some(nth(j)),
             _ => None,
+        }
+    }
+
+    /// Up and Down on a list row: the row above or below (skipping songs that can't play), and
+    /// from the first row to the search box. False when the focus isn't on a row.
+    pub fn move_row(&mut self, up: bool) -> bool {
+        let Some(a) = self.focus.filter(|a| a.row()) else { return false };
+        self.keyboard = true;
+        let rows = self.rows();
+        let next = match rows.iter().position(|r| *r == a) {
+            Some(0) if up => self.box_open().then_some(Act::SearchBox),
+            Some(i) => rows.get(if up { i - 1 } else { i + 1 }).copied(),
+            None => rows.first().copied(),
         };
         if let Some(n) = next {
             self.focus = Some(n);
@@ -638,18 +742,183 @@ impl Ui {
         true
     }
 
+    /// Whether the search box is open: on its own screen, or over the playlist open.
+    pub fn box_open(&self) -> bool {
+        self.view == View::Search || self.sifting
+    }
+
     /// Whether typing goes to the search box.
     pub fn editing(&self) -> bool {
-        self.view == View::Search && self.focus == Some(Act::SearchBox)
+        self.box_open() && self.focus == Some(Act::SearchBox)
     }
 
     /// Down from the search box: the first song found.
     pub fn first_found(&mut self) {
-        if let Some(j) = self.search.found.iter().position(|f| !f.track.uri.is_empty()) {
+        if let Some(&first) = self.rows().first() {
             self.keyboard = true;
-            self.focus = Some(Act::Track(j));
+            self.focus = Some(first);
             self.reveal_focus();
         }
+    }
+
+    /// Whether the open playlist shows only the songs that have what is typed.
+    fn sifted(&self) -> bool {
+        self.sifting && !self.search.query().is_empty()
+    }
+
+    /// What a search in the playlist open says when none of the songs here has what is typed.
+    fn no_hits(&self) -> &'static str {
+        let View::Playlist(i) = self.view else { return NO_SONGS };
+        let more = self.playlist(i).and_then(|p| self.tracks.get(&p.id)).is_some_and(|t| t.more);
+        if more { SEARCHING } else { NO_SONGS }
+    }
+
+    /// The songs of the playlist open.
+    fn open_songs(&self) -> &[Track] {
+        let View::Playlist(i) = self.view else { return &[] };
+        self.playlist(i).and_then(|p| self.tracks.get(&p.id)).map_or(&[], |t| &t.items)
+    }
+
+    /// How many songs of the playlist open show, and the song in the `row`th place shown.
+    fn song_rows(&self) -> usize {
+        if self.sifted() { self.search.hits.len() } else { self.open_songs().len() }
+    }
+    fn song_at(&self, row: usize) -> usize {
+        if self.sifted() { self.search.hits.get(row).copied().unwrap_or(usize::MAX) } else { row }
+    }
+
+    /// Which places of the playlist open are in view.
+    fn songs_in_view(&self) -> std::ops::Range<usize> {
+        let first = ((self.scroll - INSET) / SONG_ROW).floor().max(0.0) as usize;
+        let last = ((self.scroll + self.list_height) / SONG_ROW).ceil() as usize + 1;
+        first..last.min(self.song_rows())
+    }
+
+    /// Frees the covers that nothing shows any more: all but those of the playlists, the songs found,
+    /// the songs in view, the song playing and `last`, the widget's playlist.
+    pub fn tidy_art(&mut self, last: &str) {
+        let own = self.search.own.iter().take(self.search.own_rows()).filter_map(|o| self.own_song(o)).map(|s| &s.1.img);
+        let songs = self.songs_in_view().filter_map(|at| self.open_songs().get(self.song_at(at))).map(|t| &t.img);
+        let lists = self.playlists.iter().flatten().map(|p| &p.img);
+        let keep: HashSet<String> = self.search.found.iter().map(|f| &f.track.img).chain(own).chain(songs).chain(lists).cloned().collect();
+        self.images.retain(|url, _| *url == self.now.img || url == last || keep.contains(url));
+    }
+
+    /// Whether there is anything to search: the library, or songs in the playlist open.
+    pub fn searchable(&self) -> bool {
+        self.library()
+            && match self.view {
+                View::Main | View::Search => true,
+                View::Playlist(_) => !self.open_songs().is_empty(),
+                View::Settings => false,
+            }
+    }
+
+    /// The song at `own` and its playlist.
+    pub fn own_song(&self, own: &Own) -> Option<(&Playlist, &Track)> {
+        let pl = self.playlists.as_ref()?.iter().find(|p| p.id == own.list)?;
+        Some((pl, self.tracks.get(&pl.id)?.items.get(own.at)?))
+    }
+
+    /// The playlists a search looks through, by their place among all of them, and their songs once
+    /// asked for.
+    fn own_lists(&self) -> impl Iterator<Item = (usize, &Playlist, Option<&Tracks>)> {
+        let lists = self.playlists.iter().flatten().enumerate();
+        lists.filter(|(_, p)| is_listed(p) && p.count != 0).map(|(i, p)| (i, p, self.tracks.get(&p.id)))
+    }
+
+    /// The next of those whose songs aren't here yet, unless one is on its way: they are asked for
+    /// one at a time.
+    pub fn next_unread(&self) -> Option<usize> {
+        if self.own_lists().any(|(_, _, t)| t.is_some_and(|t| t.loading)) {
+            return None;
+        }
+        self.own_lists().find(|(_, _, t)| t.is_none()).map(|(i, _, _)| i)
+    }
+
+    /// What the line over the user's own songs says when it isn't how many there are.
+    fn own_note(&self) -> &'static str {
+        let waiting = self.playlists.is_none() || self.own_lists().any(|(_, _, t)| t.is_none_or(|t| t.loading || t.more));
+        if waiting && self.status != Status::Failed {
+            SEARCHING
+        } else if self.playlists.is_none() {
+            "Didn\u{2019}t load"
+        } else if self.own_lists().any(|(_, _, t)| t.is_none_or(|t| t.msg.is_some())) {
+            "Some didn\u{2019}t load"
+        } else if self.search.own.is_empty() {
+            "None"
+        } else {
+            ""
+        }
+    }
+
+    /// Looks for what is typed in the songs already here: the open playlist's, or all of the user's
+    /// own playlists'. Done again when songs arrive, keeping the focus and the place in the list.
+    pub fn look(&mut self) {
+        let query = plain(&self.search.query());
+        if self.sifting {
+            self.search.hits = if query.is_empty() {
+                Vec::new()
+            } else {
+                self.open_songs().iter().enumerate().filter(|(_, t)| rank(t, &query).is_some()).map(|(j, _)| j).collect()
+            };
+            return;
+        }
+        if self.view != View::Search {
+            return;
+        }
+        // One letter is in every song: it is looked for only once asked for with Enter.
+        let few = self.search.query().chars().count() < SEARCH_MIN && self.search.query() != self.search.asked;
+        let query = if few { String::new() } else { query };
+        let mut own: Vec<(u8, Own)> = Vec::new();
+        for (_, pl, tracks) in self.own_lists().filter(|_| !query.is_empty()) {
+            let mut seen = HashSet::new();
+            for (at, tr) in tracks.map_or(&[][..], |t| &t.items).iter().enumerate() {
+                if let Some(rank) = rank(tr, &query).filter(|_| !tr.uri.is_empty()) {
+                    if seen.insert(tr.uri.as_str()) {
+                        own.push((rank, Own { list: pl.id.clone(), at }));
+                    }
+                }
+            }
+        }
+        own.sort_by_key(|o| o.0); // keeps the playlists' order within a rank
+        let own: Vec<Own> = own.into_iter().map(|o| o.1).collect();
+        if query != self.search.looked {
+            self.search.all = false;
+        } else if own == self.search.own {
+            return;
+        }
+        let rows = self.search.own_rows();
+        let focused = match self.focus {
+            Some(Act::Own(j)) => self.search.own.get(j).cloned(),
+            _ => None,
+        };
+        self.search.looked = query;
+        self.search.own = own;
+        if let Some(f) = focused {
+            let at = self.search.own.iter().position(|o| *o == f).filter(|&j| j < self.search.own_rows());
+            self.focus = Some(at.map_or(Act::SearchBox, Act::Own));
+        }
+        if self.scroll > 0.0 {
+            self.scroll = (self.scroll + (self.search.own_rows() as f32 - rows as f32) * SONG_ROW).max(0.0);
+        }
+        self.hover = None;
+        self.pressed = None;
+    }
+
+    /// Spotify's songs in the search were replaced: a press on one is off, and a list scrolled into
+    /// them goes back to the top. The user's own songs above stay as they are.
+    pub fn spotify_changed(&mut self) {
+        if self.scroll > self.search.parts().1 {
+            self.scroll_to(0.0);
+        }
+        self.hover = self.hover.filter(|a| !matches!(a, Act::Track(_)));
+        self.pressed = self.pressed.filter(|a| !matches!(a, Act::Track(_)));
+    }
+
+    /// Whether the song playing is `tr`, from the playlist `pl`.
+    fn plays_from(&self, pl: &Playlist, tr: &Track) -> bool {
+        self.now.active && self.now.ctx == pl.uri && !tr.uri.is_empty() && tr.uri == self.now.uri
     }
 
     /// The song in row `j` of the list open, and whether it is the one playing.
@@ -659,7 +928,7 @@ impl Ui {
             View::Playlist(p) => {
                 let pl = self.playlist(p)?;
                 let tr = self.tracks.get(&pl.id)?.items.get(j)?;
-                Some((tr, now.active && now.ctx == pl.uri && !tr.uri.is_empty() && tr.uri == now.uri))
+                Some((tr, self.plays_from(pl, tr)))
             }
             // A song found is that song wherever it plays from, and in the user's region.
             View::Search => {
@@ -672,9 +941,10 @@ impl Ui {
 
     /// Scrolls the focused list row into view.
     pub fn reveal_focus(&mut self) {
-        let Some(i) = self.focus.and_then(Act::row) else { return };
-        let h = if matches!(self.focus, Some(Act::Track(_))) { SONG_ROW } else { ROW };
-        let (top, bottom) = (i as f32 * h, INSET * 2.0 + (i + 1) as f32 * h);
+        let Some((y, h)) = self.focus.and_then(|f| self.row_place(f)) else { return };
+        // The first row brings what is above it into view too.
+        let first = self.rows().first() == self.focus.as_ref();
+        let (top, bottom) = (if first { 0.0 } else { y - INSET }, y + h + INSET);
         let at = match self.goal {
             Some((v, g)) if v == self.view => g,
             _ => self.scroll,
@@ -738,13 +1008,21 @@ impl Ui {
                 }
                 (name, Button, None)
             }
+            Act::Own(j) => {
+                let Some((pl, tr)) = self.search.own.get(j).and_then(|o| self.own_song(o)) else { return (s("Song"), Button, None) };
+                let by = if tr.artists.is_empty() { String::new() } else { format!(" by {}", tr.artists) };
+                let playing = if self.plays_from(pl, tr) { ", playing" } else { "" };
+                (format!("{}{by}, in {}{playing}", tr.name, pl.name), Button, None)
+            }
+            Act::AllOwn => (format!("Show all {} in your playlists", thousands(self.search.own.len() as u64)), Button, None),
             Act::AllowLiked => (s(ALLOW), Button, None),
             Act::Back => (s("Back"), Button, None),
             // Not "Play": the player's own button has that name.
             Act::PlayAll => (s("Play playlist"), Button, None),
             Act::ShuffleAll => (s("Shuffle play"), Button, None),
+            Act::Search if self.view != View::Main => (s(SEARCH_THIS), Button, None),
             Act::Search => (s("Search"), Button, None),
-            Act::SearchBox => (s("Search songs"), Text, Some(self.search.field.text())),
+            Act::SearchBox => (s(self.search_label()), Text, Some(self.search.field.text())),
             Act::ClearSearch => (s("Clear search"), Button, None),
             Act::Settings => (s("Settings"), Button, None),
             Act::Theme(i) => {
@@ -767,7 +1045,13 @@ impl Ui {
                 (format!("Version {v}{state}. Check for updates"), Button, None)
             }
             Act::Quit => (s("Quit"), Button, None),
+            Act::ScrollBar => (s("Scroll bar"), Slider, None),
         }
+    }
+
+    /// What the search box is for.
+    fn search_label(&self) -> &'static str {
+        if self.sifting { SEARCH_THIS } else { "Search songs" }
     }
 
     /// What the flyout is called for a screen reader.
@@ -789,15 +1073,19 @@ impl Ui {
             // The list's own note when the playlists couldn't load: it is all that is shown.
             Status::Ready if self.playlists.is_none() => self.playlists_msg.clone(),
             Status::Ready => match self.view {
+                View::Playlist(_) if self.sifted() && self.search.hits.is_empty() => Some(self.no_hits().into()),
+                View::Playlist(_) if self.sifted() => Some(songs_found(self.search.hits.len())),
                 View::Playlist(i) => self.playlist(i).and_then(|pl| {
                     let tracks = self.tracks.get(&pl.id)?;
                     if tracks.ask && self.allowing { Some(WAITING.into()) } else { songs_note(pl, tracks) }
                 }),
-                View::Search if self.search.loading => Some("Searching".into()),
-                View::Search => self.search.note().or_else(|| {
-                    let n = self.search.found.len();
-                    Some(format!("{n} {} found", if n == 1 { "song" } else { "songs" }))
-                }),
+                View::Search if self.search.looked.is_empty() => Some(SEARCH_HINT.into()),
+                View::Search if self.search.loading || self.search.asked.is_empty() => Some(SEARCHING.into()),
+                View::Search => {
+                    let spotify = self.search.note().unwrap_or_else(|| songs_found(self.search.found.len()));
+                    let own = self.search.own.len();
+                    Some(if own == 0 { spotify } else { format!("{own} in your playlists. {spotify}") })
+                }
                 _ => None,
             },
             Status::Connecting => Some("Connecting".into()),
@@ -829,11 +1117,39 @@ impl Ui {
         ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0)
     }
 
-    /// Jumps the list by `dy` (dragging the scroll bar), ending any glide.
-    pub fn scroll_by(&mut self, dy: f32) {
-        let max = self.max_scroll();
-        self.scroll = (self.scroll + dy).clamp(0.0, max);
+    /// Puts the list at `y`, ending any glide.
+    pub fn scroll_to(&mut self, y: f32) {
+        self.scroll = y.clamp(0.0, self.max_scroll());
         self.goal = None;
+    }
+
+    /// The scroll bar's top and height, when the list is longer than its space.
+    fn bar(&self) -> Option<(f32, f32)> {
+        let (content, over) = (self.content_height(), self.max_scroll());
+        if over <= 0.5 || self.list_height < BAR_MIN * 2.0 {
+            return None;
+        }
+        let track = self.list_height - 6.0;
+        let h = (track * self.list_height / content).max(BAR_MIN);
+        Some((self.list_top + 3.0 + (track - h) * (self.scroll / over).clamp(0.0, 1.0), h))
+    }
+
+    fn over_bar(&self, x: f32, y: f32) -> bool {
+        (WIDTH - BAR_ZONE..WIDTH).contains(&x) && y >= self.list_top && y < self.list_top + self.list_height && self.bar().is_some()
+    }
+
+    /// Takes hold of the scroll bar at `y`. Pressed beside it, it comes to the pointer first.
+    pub fn grab_bar(&mut self, y: f32) {
+        let Some((top, h)) = self.bar() else { return };
+        self.grab = Some(if y >= top && y < top + h { y - top } else { h / 2.0 });
+        self.drag_bar(y);
+    }
+
+    /// Moves the list with the scroll bar held, the pointer now at `y`.
+    pub fn drag_bar(&mut self, y: f32) {
+        let (Some(grab), Some((_, h))) = (self.grab, self.bar()) else { return };
+        let room = (self.list_height - 6.0 - h).max(1.0);
+        self.scroll_to((y - grab - self.list_top - 3.0) / room * self.max_scroll());
     }
 
     /// Keeps the list's position within its content. It leaves a glide going: this runs every
@@ -900,12 +1216,11 @@ impl Ui {
     fn content_height(&self) -> f32 {
         match self.view {
             View::Main => self.playlists.as_ref().map_or(0.0, |p| p.len() as f32 * ROW + INSET * 2.0),
-            View::Playlist(i) => {
-                let id = self.playlist(i).map(|p| p.id.as_str()).unwrap_or("");
-                self.tracks.get(id).map_or(0.0, |t| t.items.len() as f32 * SONG_ROW + INSET * 2.0)
-            }
-            View::Search if self.search.found.is_empty() => 0.0,
-            View::Search => self.search.found.len() as f32 * SONG_ROW + INSET * 2.0,
+            View::Playlist(_) if self.sifted() && self.search.hits.is_empty() => 0.0,
+            View::Playlist(_) => self.song_rows() as f32 * SONG_ROW + INSET * 2.0,
+            View::Search if self.search.looked.is_empty() => 0.0,
+            // With nothing of Spotify's yet, room for the note.
+            View::Search => self.search.parts().2 + (self.search.found.len() as f32 * SONG_ROW).max(56.0) + INSET,
             View::Settings => 0.0,
         }
     }
@@ -950,7 +1265,7 @@ impl Ui {
     /// stopped), so they are asked for again.
     pub fn forget_pending(&mut self) {
         self.images.retain(|_, i| !i.px.is_empty());
-        self.tracks.retain(|_, t| !t.loading);
+        self.tracks.retain(|_, t| !t.loading && !t.more);
         if self.search.loading {
             self.search.loading = false;
             self.search.number += 1;
@@ -972,7 +1287,10 @@ impl Ui {
         if url.is_empty() {
             return None;
         }
-        self.request_cover(url, (dip * self.scale).ceil() as u32);
+        // Dragging the scroll bar passes too many songs to fetch a cover for each: once it is let go.
+        if self.grab.is_none() {
+            self.request_cover(url, (dip * self.scale).ceil() as u32);
+        }
         let i = self.images.get_mut(url)?;
         if i.bmp.is_none() && !i.px.is_empty() {
             i.bmp = gfx::bitmap(p.rt, i.size, &i.px);
@@ -1064,6 +1382,7 @@ impl Ui {
         if let View::Playlist(i) = self.view {
             if !lib || self.playlist(i).is_none() {
                 self.view = View::Main;
+                self.sifting = false;
             }
         }
         if self.view == View::Search && !lib {
@@ -1087,7 +1406,8 @@ impl Ui {
             view => {
                 let dock = (bottom - DOCK).max(top);
                 match view {
-                    View::Playlist(i) => self.header_songs(p, t, i),
+                    View::Playlist(i) if !self.sifting => self.header_songs(p, t, i),
+                    View::Playlist(_) => self.header_search(p, t),
                     View::Search => self.header_search(p, t),
                     _ => self.header_main(p, t, "Playlists", true),
                 }
@@ -1217,7 +1537,7 @@ impl Ui {
         let editing = self.editing();
         let w = BOX_TEXT_END - TEXT_X;
         if self.search.field.is_empty() {
-            p.text("Search songs", Font::Body, rect(TEXT_X, y, w, BOX_H), t.muted, Align::Left, true);
+            p.text(self.search_label(), Font::Body, rect(TEXT_X, y, w, BOX_H), t.muted, Align::Left, true);
         } else {
             let clear = icon_box(ROW_END - ICON / 2.0, HEADER / 2.0);
             self.button(p, t, clear, Act::ClearSearch, true);
@@ -1247,14 +1567,20 @@ impl Ui {
         (x * self.scale).round() / self.scale
     }
 
-    /// Back, the playlist's name, then play and shuffle play, as icons like every other header's.
+    /// Back, the playlist's name, then search, play and shuffle play, as icons like every other header's.
     fn header_songs(&mut self, p: &Paint, t: &Theme, i: usize) {
         let name = self.playlist(i).map(|p| p.name.clone()).unwrap_or_default();
         self.back_button(p, t);
         let cy = HEADER / 2.0;
         let shuffle = icon_box(ROW_END - ICON / 2.0, cy);
         let play = rect(shuffle.left - CTRL, shuffle.top, CTRL, CTRL);
-        p.text(&name, Font::Strong, rect(TEXT_X, 0.0, play.left - 8.0 - TEXT_X, HEADER), t.text, Align::Left, true);
+        let mut first = play;
+        if self.searchable() {
+            first = rect(play.left - CTRL, play.top, CTRL, CTRL);
+            self.button(p, t, first, Act::Search, true);
+            p.icon(Icon::Search, first.left + CTRL / 2.0, cy, ICON, if self.hot(Act::Search) { t.text } else { t.muted });
+        }
+        p.text(&name, Font::Strong, rect(TEXT_X, 0.0, first.left - 8.0 - TEXT_X, HEADER), t.text, Align::Left, true);
         self.button(p, t, play, Act::PlayAll, true);
         p.icon(Icon::Play, play.left + CTRL / 2.0, cy, ICON, t.text);
         self.button(p, t, shuffle, Act::ShuffleAll, true);
@@ -1390,12 +1716,13 @@ impl Ui {
         self.list_top = top;
         self.list_height = (bottom - top).max(0.0);
         self.keep_in_range();
+        let liked = is_liked(&pl.uri);
         let Some(tracks) = self.tracks.get(&pl.id) else {
-            self.skeleton(p, t, top, bottom, true, false);
+            self.skeleton(p, t, top, bottom, true, liked);
             return;
         };
         if tracks.loading {
-            self.skeleton(p, t, top, bottom, true, false);
+            self.skeleton(p, t, top, bottom, true, liked);
             return;
         }
         let ask = tracks.ask;
@@ -1410,15 +1737,21 @@ impl Ui {
             }
             return;
         }
-        let Some(tracks) = self.tracks.get(&pl.id) else { return };
-        let n = tracks.items.len();
+        if self.song_rows() == 0 {
+            self.note(p, t, self.no_hits(), top);
+            return;
+        }
         let clip = rect(0.0, top, WIDTH, self.list_height);
         let soft = self.clip_list(p, clip);
-        let first = ((self.scroll - INSET) / SONG_ROW).floor().max(0.0) as usize;
-        let last = (((self.scroll + self.list_height) / SONG_ROW).ceil() as usize + 1).min(n);
-        for j in first..last {
+        for at in self.songs_in_view() {
+            let j = self.song_at(at);
             let Some((tr, current)) = self.song(j).map(|(tr, c)| (tr.clone(), c)) else { break };
-            let y = top + INSET + j as f32 * SONG_ROW - self.scroll;
+            let y = top + INSET + at as f32 * SONG_ROW - self.scroll;
+            // Liked Songs come from anywhere, so their albums' covers tell them apart, not numbers.
+            if liked {
+                self.found_row(p, t, clip, y, Act::Track(j), &tr, &tr.artists, &tr.img, current);
+                continue;
+            }
             let row = rect(INSET, y, WIDTH - INSET * 2.0, SONG_ROW);
             let playable = !tr.uri.is_empty();
             if playable {
@@ -1431,7 +1764,7 @@ impl Ui {
             } else {
                 p.text(&(j + 1).to_string(), Font::Small, rect(EDGE - 6.0, y, SLOT + 12.0, SONG_ROW), t.faint, Align::Center, true);
             }
-            Self::song_text(p, t, &tr, y, false);
+            Self::song_text(p, t, &tr, &tr.artists, y, false);
             if playable && row.bottom > clip.top && row.top < clip.bottom {
                 self.add(clip_rect(row, clip), Act::Track(j));
             }
@@ -1440,8 +1773,9 @@ impl Ui {
         self.scrollbar(p, t);
     }
 
-    /// A song row's name, artists and length, with the bars in place of the length when `bars`.
-    fn song_text(p: &Paint, t: &Theme, tr: &Track, y: f32, bars: bool) {
+    /// A song row's name, the line `under` it and its length, with the bars in place of the length
+    /// when `bars`.
+    fn song_text(p: &Paint, t: &Theme, tr: &Track, under: &str, y: f32, bars: bool) {
         let right = WIDTH - INSET - 8.0;
         let side = if bars {
             p.icon(Icon::Bars, right - 6.0, y + SONG_ROW / 2.0, 12.0, t.accent_text);
@@ -1457,49 +1791,101 @@ impl Ui {
         let tw = right - side - 12.0 - TEXT_X;
         let ink = if tr.uri.is_empty() { t.faint } else { t.text };
         p.text(&tr.name, Font::Body, rect(TEXT_X, y + 5.5, tw, 17.0), ink, Align::Left, true);
-        p.text(&tr.artists, Font::Small, rect(TEXT_X, y + 22.5, tw, 16.0), t.muted, Align::Left, true);
+        p.text(under, Font::Small, rect(TEXT_X, y + 22.5, tw, 16.0), t.muted, Align::Left, true);
     }
 
-    /// The songs a search found, each with its album's cover, as the playlists have theirs. The
-    /// last results stay while the next search is on its way.
+    /// What a search found: the songs in the user's own playlists, each with its playlist's cover
+    /// and name, then Spotify's, each with its album's cover. The last results stay while the next
+    /// search is on its way.
     fn found(&mut self, p: &Paint, t: &Theme, top: f32, bottom: f32) {
         self.list_top = top;
         self.list_height = (bottom - top).max(0.0);
         self.keep_in_range();
-        if let Some(msg) = self.search.note() {
-            self.note(p, t, &msg, top);
-            return;
-        }
-        if self.search.found.is_empty() {
-            self.skeleton(p, t, top, bottom, true, true);
+        if self.search.looked.is_empty() {
+            self.note(p, t, SEARCH_HINT, top);
             return;
         }
         let clip = rect(0.0, top, WIDTH, self.list_height);
         let soft = self.clip_list(p, clip);
+        let (own, line, found) = self.search.parts();
+        let from = top - self.scroll;
+        self.own_line(p, t, from + INSET, clip);
+        for j in 0..self.search.own_rows() {
+            let y = from + own + j as f32 * SONG_ROW;
+            let Some((pl, tr)) = self.search.own.get(j).and_then(|o| self.own_song(o)) else { break };
+            let (tr, current) = (tr.clone(), self.plays_from(pl, tr));
+            // The playlist first: it is where the song goes on from.
+            let under = if tr.artists.is_empty() { pl.name.clone() } else { format!("{} \u{B7} {}", pl.name, tr.artists) };
+            // Liked Songs has no cover of its own, so there each song has its album's.
+            let img = if is_liked(&pl.uri) { tr.img.clone() } else { pl.img.clone() };
+            self.found_row(p, t, clip, y, Act::Own(j), &tr, &under, &img, current);
+        }
+        Self::group_line(p, t, from + line, "Spotify");
+        if let Some(msg) = self.search.note() {
+            p.text(&msg, Font::Body, rect(EDGE, from + found + 6.0, WIDTH - EDGE * 2.0, 50.0), t.muted, Align::Left, false);
+        } else if self.search.found.is_empty() {
+            self.skeleton(p, t, from + found - INSET, bottom, true, true);
+        }
         for j in 0..self.search.found.len() {
-            let y = top + INSET + j as f32 * SONG_ROW - self.scroll;
-            let row = rect(INSET, y, WIDTH - INSET * 2.0, SONG_ROW);
-            if row.bottom <= clip.top || row.top >= clip.bottom {
-                continue;
-            }
-            let (Some((tr, current)), Some(f)) = (self.song(j).map(|(tr, c)| (tr.clone(), c)), self.search.found.get(j)) else { break };
-            let img = f.img.clone();
-            let playable = !tr.uri.is_empty();
-            if playable {
-                self.wash(p, t, row, Act::Track(j));
-            }
-            let cover = rect(EDGE, y + (SONG_ROW - SLOT) / 2.0, SLOT, SLOT);
-            match self.image(p, &img, SLOT) {
-                Some(b) => p.image(&b, cover, R_SMALL),
-                None => p.fill(cover, R_SMALL, t.track, t.solid),
-            }
-            Self::song_text(p, t, &tr, y, current);
-            if playable {
-                self.add(clip_rect(row, clip), Act::Track(j));
-            }
+            let y = from + found + j as f32 * SONG_ROW;
+            let Some((tr, current)) = self.song(j).map(|(tr, c)| (tr.clone(), c)) else { break };
+            self.found_row(p, t, clip, y, Act::Track(j), &tr, &tr.artists, &tr.img, current);
         }
         p.unclip_soft(soft);
         self.scrollbar(p, t);
+    }
+
+    /// The line over a group of results.
+    fn group_line(p: &Paint, t: &Theme, y: f32, name: &str) {
+        p.text(name, Font::Label, rect(EDGE, y, WIDTH - EDGE * 2.0, HEAD_ROW), t.muted, Align::Left, true);
+    }
+
+    /// The line over the user's own songs: at its right, showing all of them when there are more, or
+    /// how the search is going.
+    fn own_line(&mut self, p: &Paint, t: &Theme, y: f32, clip: D2D_RECT_F) {
+        Self::group_line(p, t, y, "Your playlists");
+        let more = self.search.own.len() > self.search.own_rows();
+        let word = if more { format!("Show all {}", thousands(self.search.own.len() as u64)) } else { self.own_note().to_string() };
+        if word.is_empty() {
+            return;
+        }
+        let w = p.g.measure(&word, Font::Small, 200.0).0.ceil();
+        let r = rect(ROW_END - w - 8.0, y + 3.0, w + 16.0, HEAD_ROW - 6.0);
+        if more {
+            self.wash(p, t, r, Act::AllOwn);
+            if r.bottom > clip.top && r.top < clip.bottom {
+                self.add(clip_rect(r, clip), Act::AllOwn);
+            }
+        }
+        let ink = if more && self.hot(Act::AllOwn) { t.text } else { t.muted };
+        p.text(&word, Font::Small, r, ink, Align::Center, true);
+    }
+
+    /// A song's row with a cover (a note in its place when there is none), its text and its hit area.
+    #[allow(clippy::too_many_arguments)]
+    fn found_row(&mut self, p: &Paint, t: &Theme, clip: D2D_RECT_F, y: f32, a: Act, tr: &Track, under: &str, img: &str, current: bool) {
+        let row = rect(INSET, y, WIDTH - INSET * 2.0, SONG_ROW);
+        if row.bottom <= clip.top || row.top >= clip.bottom {
+            return;
+        }
+        let playable = !tr.uri.is_empty();
+        if playable {
+            self.wash(p, t, row, a);
+        }
+        let cover = rect(EDGE, y + (SONG_ROW - SLOT) / 2.0, SLOT, SLOT);
+        match self.image(p, img, SLOT) {
+            Some(b) => p.image(&b, cover, R_SMALL),
+            None => {
+                p.fill(cover, R_SMALL, t.track, t.solid);
+                if img.is_empty() {
+                    p.icon(Icon::Note, cover.left + SLOT / 2.0, y + SONG_ROW / 2.0, 14.0, t.muted);
+                }
+            }
+        }
+        Self::song_text(p, t, tr, under, y, current);
+        if playable {
+            self.add(clip_rect(row, clip), a);
+        }
     }
 
     /// Clips to the list: on glass it fades out at both ends instead of being cut off.
@@ -1536,14 +1922,12 @@ impl Ui {
         }
     }
 
+    /// The scroll bar: thin at rest, wider under the pointer and while held.
     fn scrollbar(&self, p: &Paint, t: &Theme) {
-        let content = self.content_height();
-        let overflow = content - self.list_height;
-        if overflow > 0.5 && self.list_height > 0.0 {
-            let h = (self.list_height * self.list_height / content).max(20.0);
-            let y = self.list_top + 3.0 + (self.list_height - 6.0 - h) * self.scroll / overflow;
-            p.fill(rect(WIDTH - 5.0, y, 3.0, h), 1.5, t.muted, 0.4);
-        }
+        let Some((y, h)) = self.bar() else { return };
+        let hot = self.grab.is_some() || self.hover == Some(Act::ScrollBar);
+        let w = if hot { BAR_HOT } else { BAR };
+        p.fill(rect(WIDTH - 2.0 - w, y, w, h), w / 2.0, t.muted, if self.grab.is_some() { 0.9 } else if hot { 0.65 } else { 0.4 });
     }
 
     // ---- The docked player ----------------------------------------------------------------------

@@ -50,6 +50,21 @@ test('Liked Songs comes first, and its songs play from Liked Songs', async () =>
   await app.waitFor('Liked Songs, 3 songs, playing');
 });
 
+test('Liked Songs fetches its songs’ covers, and only those in view', async () => {
+  t.fake.state.liked = likedSongs(200);
+  t.fake.state.liked.forEach((tr, j) => { tr.album.images[0].url = `https://i.scdn.co/image/c${1000 + j}`; });
+  const app = await start();
+  const covers = () => t.fake.requests.map(r => Number(/^\/image\/c(1\d{3})$/.exec(r.path)?.[1]) - 1000).filter(j => j >= 0);
+  await app.press('Playlist 1, 5 songs');
+  await app.waitFor('Song 1.1 by Artist 1');
+  assert.deepEqual(covers(), [], 'a playlist’s songs have numbers, not covers');
+  await app.press(ID.back);
+  await app.press('Liked Songs, 200 songs');
+  await app.waitFor('Liked 1 by Singer 1');
+  await until(() => covers().includes(0) && covers().includes(4), 'the first songs’ covers');
+  assert.ok(Math.max(...covers()) < 30, 'not those further down');
+});
+
 test('a song is played by itself, not its place, so liking another meanwhile can’t shift it', async () => {
   t.fake.state.liked = likedSongs(3);
   const app = await start();

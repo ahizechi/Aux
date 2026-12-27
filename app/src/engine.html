@@ -128,8 +128,10 @@ function signOut(msg) {
 function status(s, msg) { send({ t: 'status', s, msg: msg || '' }); }
 
 // ---- Web API -----------------------------------------------------------------------------------
+const API = 'https://api.spotify.com/v1/';
 async function api(path, opts = {}, retried = false) {
-  const r = await fetch(path.startsWith('https:') ? path : 'https://api.spotify.com/v1/' + path,
+  // The next page of a list comes as a whole address; the sign-in goes to Spotify's Web API only.
+  const r = await fetch(API + (path.startsWith(API) ? path.slice(API.length) : path),
     { ...opts, headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' } });
   if (r.status === 401 && !retried) { access = null; return api(path, opts, true); }
   if (r.status === 429 && !retried && !opts.once) {
@@ -191,6 +193,9 @@ async function loadPlaylists() {
     send({ t: 'playlists', items, plan: me.product || '' });
   } catch (e) { log('playlists: ' + e.message); if (asked === session) send({ t: 'playlists', items: null, msg: 'Couldn’t load your playlists.' }); }
 }
+// Once Spotify says it is asked too often, no more song lists are asked for until LIST_WAIT is up.
+const LIST_WAIT = 60000;
+let listsAfter = 0;
 async function loadTracks(id) {
   // Songs stay right when the same account signs in again (to allow adding), so `me` decides.
   const out = [], asked = me;
@@ -198,28 +203,33 @@ async function loadTracks(id) {
   // Not requested when the sign-in may not list them: the app offers to ask in the browser.
   if (id === LIKED && !may('user-library-read')) { reply({ items: [], readable: false, ask: true }); return; }
   try {
+    if (Date.now() < listsAfter) throw new Error('waiting, asked too often');
     let next = null;
     // The Web API calls a playlist's songs "items" since 2026; older deployments used "tracks".
     for (const path of id === LIKED ? ['me/tracks?limit=50'] : [`playlists/${id}/items?limit=100`, `playlists/${id}/tracks?limit=100`]) {
       const r = await api(path);
       if (r.status === 404 && path.includes('/items')) continue;
       if (r.status === 403) { reply({ items: [], readable: false, ask: id === LIKED }); return; }
-      if (!r.ok) throw new Error('HTTP ' + r.status);
+      if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { status: r.status });
       const page = await r.json();
       add(page); next = page.next;
       break;
     }
     // Liked Songs can run to thousands, 50 at a time: the first ones show while the rest load.
-    if (id === LIKED && next) reply({ items: out, readable: true });
+    if (id === LIKED && next) reply({ items: out, readable: true, more: true });
     while (next && out.length < MAX_ITEMS) { const page = await apiJson(next); add(page); next = page.next; }
     reply({ items: out, readable: true });
-  } catch (e) { log('tracks: ' + e.message); reply({ items: [], readable: false, msg: 'Couldn’t load the songs.' }); }
+  } catch (e) {
+    if (e.status === 429) listsAfter = Date.now() + LIST_WAIT;
+    log('tracks: ' + e.message);
+    reply({ items: [], readable: false, msg: 'Couldn’t load the songs.' });
+  }
   function add(page) {
     for (const it of page.items || []) {
       const tr = it && (it.item || it.track);
       if (!tr) { out.push({ name: 'Unavailable', artists: '', uri: '', ms: 0 }); continue; }
       out.push({ name: tr.name || '', artists: (tr.artists || tr.show && [tr.show] || []).map(a => a.name).join(', '),
-        uri: tr.uri || '', ms: tr.duration_ms || 0 });
+        uri: tr.uri || '', ms: tr.duration_ms || 0, ...id === LIKED && { img: pickImage(tr.album && tr.album.images, 56) } });
     }
   }
 }

@@ -142,7 +142,7 @@ fn sample_ui() -> Ui {
     let items = SONGS
         .iter()
         .enumerate()
-        .map(|(j, &(name, artists, ms))| Track { name: name.into(), artists: artists.into(), uri: format!("spotify:track:t{j}"), ms })
+        .map(|(j, &(name, artists, ms))| Track { name: name.into(), artists: artists.into(), uri: format!("spotify:track:t{j}"), ms, ..Default::default() })
         .collect();
     ui.tracks.insert("p0".into(), Tracks { items, readable: true, loading: false, ..Default::default() });
     ui
@@ -158,22 +158,74 @@ fn searching(ui: &mut Ui, text: &str, n: usize) {
     ui.search.field.insert(&text.encode_utf16().collect::<Vec<u16>>());
     ui.search.asked = ui.search.query();
     let song = |(j, &(name, artists, ms)): (usize, &(&str, &str, u64))| Found {
-        track: Track { name: name.into(), artists: artists.into(), uri: format!("spotify:track:t{j}"), ms },
+        track: Track { name: name.into(), artists: artists.into(), uri: format!("spotify:track:t{j}"), ms, img: format!("sample:list{}", j % LISTS.len()) },
         album: String::new(),
-        img: format!("sample:list{}", j % LISTS.len()),
     };
     ui.search.found = SONGS.iter().enumerate().take(n).map(song).collect();
+    ui.look();
+}
+
+/// The playlists' own songs read, so the search finds them there: the first `n` read, the next on its way.
+fn read_songs(ui: &mut Ui, n: usize) {
+    let lists: Vec<Playlist> = ui.playlists.iter().flatten().cloned().collect();
+    for (i, pl) in lists.iter().enumerate().take(n + 1) {
+        let song = |(j, &(name, artists, ms)): (usize, &(&str, &str, u64))| Track { name: name.into(), artists: artists.into(), uri: format!("spotify:track:t{j}"), ms, img: format!("sample:list{}", j % LISTS.len()) };
+        let items = if i < n { SONGS.iter().enumerate().skip(i % 3).map(song).collect() } else { Vec::new() };
+        ui.tracks.insert(pl.id.clone(), Tracks { items, readable: i < n, loading: i == n, ..Default::default() });
+    }
+    ui.look();
+}
+
+/// The search open over a playlist, with `text` typed.
+fn sifting(ui: &mut Ui, text: &str) {
+    ui.view = View::Playlist(1);
+    ui.sifting = true;
+    ui.focus = Some(Act::SearchBox);
+    ui.search.caret = true;
+    ui.search.field.insert(&text.encode_utf16().collect::<Vec<u16>>());
+    ui.look();
 }
 
 /// The search in each of its states.
-const SEARCHES: [State; 7] = [
+const SEARCHES: [State; 15] = [
+    ("liked-songs", |ui| {
+        read_songs(ui, 1);
+        ui.view = View::Playlist(0);
+        ui.tracks.get_mut("liked").unwrap().items[3].img.clear();
+    }),
+    ("search-own", |ui| {
+        searching(ui, "neon", 6);
+        read_songs(ui, 99);
+    }),
+    ("search-own-all", |ui| {
+        searching(ui, "neon", 6);
+        read_songs(ui, 99);
+        ui.search.all = true;
+        ui.hover = Some(Act::Own(1));
+    }),
+    ("search-own-reading", |ui| {
+        searching(ui, "neon", 6);
+        read_songs(ui, 1);
+    }),
+    ("search-own-failed", |ui| {
+        searching(ui, "neon", 0);
+        read_songs(ui, 99);
+        ui.search.msg = Some("Couldn\u{2019}t search. Press Enter to try again.".into());
+        ui.hover = Some(Act::AllOwn);
+    }),
+    ("sift-empty", |ui| sifting(ui, "")),
+    ("sift", |ui| {
+        sifting(ui, "neon");
+        ui.hover = Some(Act::Track(0));
+    }),
+    ("sift-none", |ui| sifting(ui, "nothing like it")),
     ("search", |ui| searching(ui, "", 0)),
     ("search-found", |ui| searching(ui, "neon hours", 10)),
     ("search-long", |ui| {
         searching(ui, "a very long search that does not fit in the box at all", 10);
         ui.search.field.go(44, true);
-        ui.hover = Some(Act::Track(1));
         ui.scroll = 60.0;
+        ui.hover = Some(Act::ScrollBar);
     }),
     ("search-loading", |ui| {
         searching(ui, "neon", 0);
@@ -394,8 +446,22 @@ fn widgets(g: &Gfx, dir: &Path, light: bool) -> Result<()> {
     })
 }
 
-/// `--preview bench`: the time to draw one flyout frame (playlists and player), as the panel
-/// draws it, averaged over many frames.
+/// The search open in a big library: 50 playlists of 400 songs, a third of them with accents.
+fn big_library(ui: &mut Ui) {
+    let song = |j: usize| {
+        let (name, artists, ms) = SONGS[j % SONGS.len()];
+        let name = if j.is_multiple_of(3) { format!("{name} \u{e9}t\u{e9} {j}") } else { format!("{name} {j}") };
+        Track { name, artists: artists.into(), uri: format!("spotify:track:b{j}"), ms, ..Default::default() }
+    };
+    let list = |i: usize| Playlist { id: format!("b{i}"), uri: format!("spotify:playlist:b{i}"), name: format!("List {i}"), own: true, count: 400, ..Default::default() };
+    ui.playlists = Some((0..50).map(list).collect());
+    ui.tracks = (0..50).map(|i| (format!("b{i}"), Tracks { items: (i * 400..(i + 1) * 400).map(song).collect(), readable: true, ..Default::default() })).collect();
+    ui.search.all = true;
+    searching(ui, "neon", 10);
+}
+
+/// `--preview bench`: the time to look through a big library's 20,000 songs, and to draw one
+/// flyout frame (list and player), as the panel draws it, averaged over many.
 fn bench(g: &Gfx) -> Result<()> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -411,10 +477,18 @@ fn bench(g: &Gfx) -> Result<()> {
         let rt = g.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         let t = Theme::new(true, 0);
-        for (name, view) in [("playlists", View::Main), ("songs", View::Playlist(1))] {
+        for (name, view) in [("playlists", View::Main), ("songs", View::Playlist(1)), ("search", View::Search)] {
             let mut ui = sample_ui();
             ui.now = playing(false);
             ui.view = view;
+            if view == View::Search {
+                big_library(&mut ui);
+                let t0 = Instant::now();
+                for _ in 0..20 {
+                    ui.look();
+                }
+                println!("bench look: {:.1} ms, {} songs found", t0.elapsed().as_secs_f64() * 1000.0 / 20.0, ui.search.own.len());
+            }
             // AUX_LOOK=cover,glass turns on those choices.
             let look = std::env::var("AUX_LOOK").unwrap_or_default();
             ui.flags.cover_colour = look.contains("cover");

@@ -28,11 +28,12 @@ export const CLIENT_ID = '0123456789abcdef0123456789abcdef';
 /// the player's Play and a playlist's Play, the volume button and its slider.
 export const ID = { toggle: 4, prev: 5, next: 6, shuffle: 7, repeat: 8, seek: 9, volume: 10, mute: 11, volumeMenu: 12,
   back: 13, playAll: 14, shuffleAll: 15, settings: 16, coverColour: 25, glass: 26, bandText: 17, startup: 18, mediaKeys: 19, signOut: 20,
-  checkUpdates: 21, addSong: 23, search: 27, searchBox: 28, clearSearch: 29 };
+  checkUpdates: 21, addSong: 23, search: 27, searchBox: 28, clearSearch: 29, allOwn: 30 };
 
 // MSAA roles and states the tests read.
 export const ROLE = { button: 43, check: 44, radio: 45, slider: 51, text: 42 };
 export const STATE_CHECKED = 0x10;
+export const STATE_FOCUSED = 0x4;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 

@@ -86,9 +86,8 @@ const T_SEARCH: usize = 10;
 /// Blinks the search box's caret.
 const T_CARET: usize = 11;
 
-/// How long typing pauses before Aux searches, and the fewest characters it does that for.
+/// How long typing pauses before Aux asks Spotify.
 const SEARCH_PAUSE: u32 = 350;
-const SEARCH_MIN: usize = 2;
 
 /// How long a change shown ahead of Spotify outlasts Spotify's states that disagree with it.
 const AHEAD_FOR: Duration = Duration::from_secs(3);
@@ -102,6 +101,8 @@ const PANEL_CLASS: PCWSTR = w!("AuxPanel");
 const HOST_CLASS: PCWSTR = w!("AuxHost");
 /// The taskbar widget's art is fetched at the docked player's size, so both share one copy.
 const COVER_DIP: f32 = 40.0;
+/// How many covers are kept while scrolling Liked Songs before those out of view are freed.
+const COVERS_KEPT: usize = 400;
 
 const FADE_S: f32 = 0.16;
 const LIFT: f32 = 10.0;
@@ -408,7 +409,7 @@ fn place_panel(app: &mut App) {
         app.grow_up = app.anchor.y > (info.rcWork.top + info.rcWork.bottom) / 2;
         app.ui.viewport = (r.bottom - r.top) as f32 / layout_scale;
         app.ui.scale = layout_scale;
-        app.ui.scroll_by(0.0);
+        app.ui.scroll_to(app.ui.scroll);
         app.fading = animations_on();
         app.shown_at = Instant::now();
         app.ui.glow = 0.0;
@@ -438,7 +439,7 @@ fn show_panel(app: &mut App) {
     end_search(app); // it can be asked to show while it is open on the search
     app.ui.view = View::Main;
     app.ui.vol_open = false;
-    app.ui.scroll = 0.0;
+    app.ui.scroll_to(0.0);
     app.ui.main_scroll = 0.0;
     app.ui.hover = None;
     app.ui.pressed = None;
@@ -475,10 +476,11 @@ fn hide_panel(app: &mut App) {
     app.ui.sheet = None;
     app.ui.drop_bitmaps();
     hide_shadow(app);
+    app.ui.view = View::Main;
     end_search(app);
     app.ui.hover = None;
     app.ui.drag = None;
-    app.ui.view = View::Main;
+    app.ui.grab = None;
     app.ui.vol_open = false;
     unsafe {
         let _ = KillTimer(Some(app.panel), T_TICK);
@@ -736,22 +738,16 @@ fn show_playing(app: &mut App, ctx: &str, tr: &Track) {
     now.from.clear();
     now.ctx = ctx.to_string();
     // The album art comes with Spotify's state; until then the note stands in.
-    let was_img = std::mem::take(&mut now.img);
-    drop_art(app, &was_img);
+    now.img.clear();
+    tidy_art(app);
     app.ahead.uri = Some(tr.uri.clone());
     app.ahead.touch();
 }
 
-/// Album art is kept only for the song playing now: frees `url` once another song shows (covers of
-/// the playlists and the songs found stay).
-fn drop_art(app: &mut App, url: &str) {
-    if url.is_empty() || url == app.ui.now.img || app.last.as_ref().is_some_and(|l| l.img == url) {
-        return;
-    }
-    let listed = app.ui.playlists.iter().flatten().any(|p| p.img == url) || app.ui.search.found.iter().any(|f| f.img == url);
-    if !listed {
-        app.ui.images.remove(url);
-    }
+/// Frees the covers that nothing shows any more.
+fn tidy_art(app: &mut App) {
+    let last = app.last.as_ref().map_or("", |l| &l.img);
+    app.ui.tidy_art(last);
 }
 
 /// Next (`step` 1) or previous (-1). The first press goes straight to Spotify. Presses that
@@ -809,26 +805,57 @@ fn end_search(app: &mut App) {
         let _ = KillTimer(Some(app.panel), T_SEARCH);
         let _ = KillTimer(Some(app.panel), T_CARET);
     }
-    for f in app.ui.search.end() {
-        drop_art(app, &f.img);
-    }
+    app.ui.search.end();
+    app.ui.sifting = false;
+    tidy_art(app);
     app.ui.caret_at = None;
     tell_caret(app);
 }
 
-/// The text in the search box changed: searches once the typing pauses.
+/// While the search is open, loads the songs of the user's own playlists that aren't here yet, one
+/// playlist at a time, so they can be searched. They stay until Aux closes or the playlist changes.
+fn read_library(app: &mut App) {
+    if app.ui.view != View::Search {
+        return;
+    }
+    if let Some(i) = app.ui.next_unread() {
+        load_tracks(app, i);
+    }
+}
+
+/// Plays the `j`th song of a playlist, which then goes on from there.
+fn play_song(app: &mut App, pl: &Playlist, j: usize) {
+    let tr = app.ui.tracks.get(&pl.id).and_then(|t| t.items.get(j)).cloned();
+    // A newly liked song goes to the top and moves the others down, but each is in there once. A
+    // playlist may have a song twice, so there its place counts.
+    let from = match &tr {
+        Some(tr) if panel::is_liked(&pl.uri) => From::Song(&tr.uri),
+        _ => From::Index(j),
+    };
+    play(&pl.uri, from);
+    if let Some(tr) = tr {
+        show_playing(app, &pl.uri, &tr);
+    }
+}
+
+/// The text in the search box changed: looks through the songs already here at once, and asks
+/// Spotify once the typing pauses.
 fn typed(app: &mut App) {
     let query = app.ui.search.query();
+    app.ui.look();
+    app.ui.scroll_to(0.0);
+    app.ui.hover = None;
+    if app.ui.sifting {
+        return;
+    }
     unsafe {
         let _ = KillTimer(Some(app.panel), T_SEARCH);
         if query == app.ui.search.asked {
             return;
         }
-        if query.chars().count() < SEARCH_MIN {
-            for f in app.ui.search.forget() {
-                drop_art(app, &f.img);
-            }
-            app.ui.scroll = 0.0;
+        if query.chars().count() < panel::SEARCH_MIN {
+            app.ui.search.forget();
+            tidy_art(app);
         } else {
             SetTimer(Some(app.panel), T_SEARCH, SEARCH_PAUSE, None);
         }
@@ -840,6 +867,9 @@ fn search(app: &mut App) {
     unsafe {
         let _ = KillTimer(Some(app.panel), T_SEARCH);
     }
+    if app.ui.sifting {
+        return; // the open playlist's songs are all here
+    }
     let s = &mut app.ui.search;
     let query = s.query();
     if query.is_empty() || (query == s.asked && s.msg.is_none()) {
@@ -850,6 +880,7 @@ fn search(app: &mut App) {
     s.msg = None;
     engine::send(format!("{{\"t\":\"search\",\"n\":{},\"q\":{}}}", s.number, js(&query)));
     s.asked = query;
+    app.ui.look();
     if app.ui.status == Status::Failed && !engine::ready() {
         app.ui.forget_pending(); // there is no player page to answer
     }
@@ -939,16 +970,16 @@ fn box_key(app: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) -> bool {
     true
 }
 
-/// A character typed in the flyout. Letters go to the search box from anywhere the playlists or the
-/// songs found show, opening it first; Space stays play and pause until the box is in use.
+/// A character typed in the flyout. Letters go to the search box from anywhere a list shows, opening
+/// it first; Space stays play and pause until the box is in use.
 fn panel_char(app: &mut App, unit: u16) {
     let text = unit >= 0x20 && unit != 0x7F;
     if !app.ui.editing() {
-        let searches = app.ui.library() && matches!(app.ui.view, View::Main | View::Search) && !app.ui.vol_open;
+        let searches = app.ui.searchable() && !app.ui.vol_open;
         if !text || unit == 0x20 || !searches {
             return;
         }
-        if app.ui.view == View::Main {
+        if !app.ui.box_open() {
             act(app, Act::Search);
         }
         app.ui.focus = Some(Act::SearchBox);
@@ -1380,6 +1411,7 @@ fn track(v: &Value) -> Track {
         artists: text(v, "artists"),
         uri: text(v, "uri"),
         ms: v.get("ms").and_then(Value::f64).unwrap_or(0.0) as u64,
+        img: text(v, "img"),
     }
 }
 
@@ -1459,7 +1491,9 @@ fn on_engine(app: &mut App, raw: &str) {
         "authUrl" => {
             // The setup page is waiting to send the browser on to Spotify.
             let url = text(&v, "url");
-            if !url.starts_with("https://accounts.spotify.com/authorize?") {
+            // It goes into a reply's header and to the browser, so nothing that could end either early.
+            let plain = url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'));
+            if !plain || !url.starts_with("https://accounts.spotify.com/authorize?") {
                 return;
             }
             let (more, msg) = match text(&v, "more").as_str() {
@@ -1484,6 +1518,7 @@ fn on_engine(app: &mut App, raw: &str) {
                 let counted = app.ui.playlists.iter().flatten().any(|p| p.id == id && !snapshot.is_empty() && p.snapshot == snapshot);
                 if let Some(t) = app.ui.tracks.get_mut(&id).filter(|t| !counted && t.readable && !t.loading) {
                     t.items.push(track(&v));
+                    app.ui.look();
                 }
                 if let Some(p) = app.ui.playlists.as_mut().and_then(|l| l.iter_mut().find(|p| p.id == id)) {
                     if !counted && p.count >= 0 {
@@ -1550,10 +1585,13 @@ fn on_engine(app: &mut App, raw: &str) {
                         app.ui.view = at.map_or(View::Main, View::Playlist);
                         app.ui.hover = None;
                         app.ui.pressed = None;
-                        if let Some(i) = at {
-                            load_tracks(app, i);
+                        match at {
+                            Some(i) => load_tracks(app, i),
+                            None => end_search(app),
                         }
                     }
+                    app.ui.look();
+                    read_library(app);
                     know_songs(app);
                 }
                 _ => {
@@ -1577,7 +1615,10 @@ fn on_engine(app: &mut App, raw: &str) {
             let msg = v.get("msg").and_then(Value::str).map(str::to_string);
             let readable = v.get("readable").and_then(Value::bool).unwrap_or(false);
             let ask = v.get("ask").and_then(Value::bool).unwrap_or(false);
-            app.ui.tracks.insert(id, Tracks { items, readable, loading: false, ask, msg });
+            let more = v.get("more").and_then(Value::bool).unwrap_or(false);
+            app.ui.tracks.insert(id, Tracks { items, readable, loading: false, more, ask, msg });
+            app.ui.look();
+            read_library(app);
             remember_last(app);
             invalidate(app.panel);
         }
@@ -1588,14 +1629,10 @@ fn on_engine(app: &mut App, raw: &str) {
             }
             s.loading = false;
             s.msg = v.get("msg").and_then(Value::str).map(str::to_string);
-            let song = |f: &Value| Found { track: track(f), album: text(f, "album"), img: text(f, "img") };
-            let found = v.get("items").map(|a| a.array()).unwrap_or(&[]).iter().map(song).collect();
-            for f in std::mem::replace(&mut s.found, found) {
-                drop_art(app, &f.img);
-            }
-            app.ui.scroll = 0.0;
-            app.ui.hover = None;
-            app.ui.pressed = None;
+            let song = |f: &Value| Found { track: track(f), album: text(f, "album") };
+            s.found = v.get("items").map(|a| a.array()).unwrap_or(&[]).iter().map(song).collect();
+            app.ui.spotify_changed();
+            tidy_art(app);
             invalidate(app.panel);
         }
         "state" => {
@@ -1646,7 +1683,9 @@ fn on_engine(app: &mut App, raw: &str) {
                     n.repeat = r;
                 }
             }
-            drop_art(app, &was_img);
+            if app.ui.now.img != was_img {
+                tidy_art(app);
+            }
             remember_last(app);
             now_changed(app);
         }
@@ -1667,6 +1706,9 @@ fn on_engine(app: &mut App, raw: &str) {
                     img.bmp = None;
                     img.failed = None;
                     invalidate(app.panel);
+                    if app.ui.images.len() > COVERS_KEPT {
+                        tidy_art(app);
+                    }
                     if key == app.ui.now.img {
                         sync_band(app);
                     }
@@ -1833,14 +1875,22 @@ fn act(app: &mut App, a: Act) {
                 return;
             }
             app.ui.main_scroll = app.ui.scroll;
-            app.ui.scroll = 0.0;
+            app.ui.scroll_to(0.0);
             app.ui.view = View::Playlist(i);
             load_tracks(app, i);
         }
         Act::Search => {
-            app.ui.main_scroll = app.ui.scroll;
-            app.ui.scroll = 0.0;
-            app.ui.view = View::Search;
+            if let View::Playlist(_) = app.ui.view {
+                app.ui.songs_scroll = app.ui.scroll;
+                app.ui.sifting = true;
+            } else {
+                app.ui.main_scroll = app.ui.scroll;
+                app.ui.view = View::Search;
+                // The playlists that didn't load last time are tried again.
+                app.ui.tracks.retain(|_, t| t.msg.is_none());
+                read_library(app);
+            }
+            app.ui.scroll_to(0.0);
             app.ui.focus = Some(Act::SearchBox);
             caret_moved(app);
         }
@@ -1850,10 +1900,15 @@ fn act(app: &mut App, a: Act) {
             typed(app);
             caret_moved(app);
         }
+        // From the search in a playlist to all of its songs.
+        Act::Back if app.ui.sifting => {
+            end_search(app);
+            app.ui.scroll_to(app.ui.songs_scroll);
+        }
         Act::Back => {
             app.ui.view = View::Main;
             end_search(app);
-            app.ui.scroll = app.ui.main_scroll;
+            app.ui.scroll_to(app.ui.main_scroll);
         }
         Act::PlayAll => {
             // From the first song.
@@ -1874,7 +1929,7 @@ fn act(app: &mut App, a: Act) {
             if app.ui.view == View::Main {
                 app.ui.main_scroll = app.ui.scroll;
             }
-            app.ui.scroll = 0.0;
+            app.ui.scroll_to(0.0);
             app.ui.flags.startup = store::starts_with_windows();
             app.ui.view = View::Settings;
         }
@@ -1941,19 +1996,22 @@ fn act(app: &mut App, a: Act) {
         Act::Track(j) => {
             if let View::Playlist(i) = app.ui.view {
                 if let Some(pl) = app.ui.playlist(i).cloned() {
-                    let tr = app.ui.tracks.get(&pl.id).and_then(|t| t.items.get(j)).cloned();
-                    // A newly liked song goes to the top and moves the others down, but each is in
-                    // there once. A playlist may have a song twice, so there its place counts.
-                    let from = match &tr {
-                        Some(tr) if panel::is_liked(&pl.uri) => From::Song(&tr.uri),
-                        _ => From::Index(j),
-                    };
-                    play(&pl.uri, from);
-                    if let Some(tr) = tr {
-                        show_playing(app, &pl.uri, &tr);
-                    }
+                    play_song(app, &pl, j);
                 }
             }
+        }
+        Act::Own(j) => {
+            if let Some(o) = app.ui.search.own.get(j).cloned() {
+                if let Some(pl) = app.ui.own_song(&o).map(|s| s.0.clone()) {
+                    play_song(app, &pl, o.at);
+                }
+            }
+        }
+        Act::AllOwn => {
+            app.ui.search.all = true;
+            // The button is gone: the keyboard goes on from the first song it showed.
+            app.ui.focus = app.ui.keyboard.then_some(Act::Own(panel::OWN_SHOWN));
+            app.ui.reveal_focus();
         }
         _ => {}
     }
@@ -1984,7 +2042,7 @@ fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) {
             if a.ui.vol_open {
                 a.ui.vol_open = false;
                 a.ui.focus = Some(Act::VolumeMenu);
-            } else if a.ui.view == View::Search && !a.ui.search.field.is_empty() {
+            } else if a.ui.box_open() && !a.ui.search.field.is_empty() {
                 act(a, Act::ClearSearch);
             } else if a.ui.view != View::Main {
                 act(a, Act::Back);
@@ -2353,6 +2411,11 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         invalidate(hwnd);
                         return;
                     }
+                    if a.ui.grab.is_some() {
+                        a.ui.drag_bar(y);
+                        invalidate(hwnd);
+                        return;
+                    }
                     if a.ui.search.selecting {
                         let to = a.ui.search.at(&a.gfx, x);
                         a.ui.search.field.go(to, true);
@@ -2389,6 +2452,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 let shape = with(|a| match a.ui.hover {
                     _ if a.ui.search.selecting => IDC_IBEAM,
                     Some(Act::SearchBox) => IDC_IBEAM,
+                    Some(Act::ScrollBar) => IDC_ARROW,
                     None if a.ui.drag.is_none() => IDC_ARROW,
                     _ => IDC_HAND,
                 });
@@ -2403,7 +2467,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     // clicked, so Tab goes on from there).
                     a.ui.keyboard = false;
                     a.ui.touched = (x, y);
-                    if let Some(h) = a.ui.hit(x, y) {
+                    if let Some(h) = a.ui.hit(x, y).filter(|h| *h != Act::ScrollBar) {
                         a.ui.focus = Some(h);
                     }
                     // A click away from the volume pop-up only closes it.
@@ -2422,6 +2486,10 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                             if s == Act::Volume {
                                 set_volume(a, v);
                             }
+                        }
+                        Some(Act::ScrollBar) => {
+                            a.ui.grab_bar(y);
+                            SetCapture(hwnd);
                         }
                         Some(Act::SearchBox) => {
                             let to = a.ui.search.at(&a.gfx, x);
@@ -2443,6 +2511,12 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         finish_drag(a);
                         return;
                     }
+                    if a.ui.grab.take().is_some() {
+                        let _ = ReleaseCapture();
+                        a.ui.hover = a.ui.hit(x, y);
+                        invalidate(hwnd);
+                        return;
+                    }
                     if std::mem::take(&mut a.ui.search.selecting) {
                         let _ = ReleaseCapture();
                         return;
@@ -2459,6 +2533,9 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             WM_CAPTURECHANGED => {
                 with(|a| {
                     a.ui.search.selecting = false;
+                    if a.ui.grab.take().is_some() {
+                        invalidate(hwnd);
+                    }
                     if a.ui.drag.is_some() {
                         finish_drag(a);
                     }

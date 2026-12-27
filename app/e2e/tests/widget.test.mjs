@@ -280,6 +280,7 @@ test('a screen reader finds the widget’s controls by name and can press them',
   await until(() => t.fake.device, 'the player to register its device with Spotify');
   await app.waitStatus(null);
   await app.hide();
+  const hidden = Date.now();
   await app.placed();
   const names = async () => (await app.bandControls()).map(c => c.name);
   assert.deepEqual(await names(), ['Aux, last played Playlist 1', 'Play Playlist 1']);
@@ -295,6 +296,8 @@ test('a screen reader finds the widget’s controls by name and can press them',
   // It opens the flyout. When something in the taskbar changes, the widget (checking every 3 s) looks
   // for the taskbar's buttons again: its own aren't among them, so it stays put.
   const at = (await app.band()).left;
+  // A press within 300 ms of closing is the click that closed it, and doesn't open it again.
+  await until(() => Date.now() - hidden > 350, 'that to have passed');
   await app.bandPress('Aux, Song 1.4 by Artist 4');
   await until(async () => (await t.driver.cmd('tree')).visible, 'the flyout to open');
   await t.driver.cmd('neighbour 20 60');
@@ -324,7 +327,7 @@ test('with no player to answer, a search says so, and showing the flyout again e
   await app.type('meadow');
   await sleep(900); // longer than typing has to pause
   // Below the failure and the search's own note, loading rows would show their covers down this column.
-  const [plain, ...column] = await app.pixels([3, 200], ...Array.from({ length: 14 }, (_, i) => [30, 126 + i * 10]));
+  const [plain, ...column] = await app.pixels([3, 200], ...Array.from({ length: 8 }, (_, i) => [30, 192 + i * 10]));
   assert.ok(column.every(c => String(c) === String(plain)), 'no loading rows');
 
   await app.bandPress('Play Playlist 1');

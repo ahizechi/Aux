@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Globalization::{FoldStringW, MAP_COMPOSITE};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 
@@ -112,6 +113,24 @@ impl Field {
         }
         i
     }
+}
+
+/// Text as it is compared in a search: small letters without their accents, and plain apostrophes.
+pub fn plain(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // Splits each accented letter into the letter and its accents.
+    let mut split = vec![0u16; wide.len() * 4];
+    let n = unsafe { FoldStringW(MAP_COMPOSITE, &wide, Some(&mut split)) };
+    let split = if n > 0 { &split[..n as usize] } else { &wide[..] };
+    String::from_utf16_lossy(split)
+        .chars()
+        .filter(|c| !('\u{300}'..='\u{36F}').contains(c))
+        .map(|c| if c == '\u{2019}' { '\'' } else { c })
+        .collect::<String>()
+        .to_lowercase()
 }
 
 const CF_UNICODETEXT: u32 = 13;

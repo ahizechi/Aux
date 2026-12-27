@@ -6,8 +6,11 @@ What changed in each version of Aux, newest first.
 
 ### Added
 
-- Search: click the magnifying glass at the top of the panel, or just start typing, to find songs from all of Spotify.
-  The one you pick plays from its album. Aux forgets what you typed, and what it found, when you leave the search.
+- Search: click the magnifying glass at the top of the panel, or just start typing. It finds songs in Liked Songs and the
+  playlists you made, then in all of Spotify. A song of yours plays from its playlist, which carries on after it; one from
+  Spotify plays from its album. Aux forgets what you typed when you leave the search.
+- Search inside a playlist or Liked Songs, with the same magnifying glass or by typing, to find a song in a long list.
+- Liked Songs shows the cover of each song.
 - Two looks to choose in Settings, both off until you tick them. **Cover colour** gives the panel the colours of the
   cover of the song playing. **Glass** makes the whole panel a sheet of glass, with the desktop showing softly through
   it. It shows the desktop as it was when you opened the panel; that picture stays in memory, and is gone once you close it.
@@ -15,6 +18,7 @@ What changed in each version of Aux, newest first.
 
 ### Changed
 
+- The scroll bar is easier to use with the mouse: it grows when you point at it, and you can drag it or click beside it.
 - The rows in Settings are a little closer together, to fit the new choices.
 - Shorter wording across the panel, and Settings shows Aux's version even when it is up to date.
 
@@ -29,6 +33,8 @@ What changed in each version of Aux, newest first.
 
 - Aux checks the size of every cover it is sent before using it. A hostile script in Spotify's player page could have
   crashed Aux with a wrong one.
+- Aux checks the whole sign-in address before giving it to your browser, and sends your sign-in to Spotify's own
+  addresses only.
 
 ## [0.4.1] - 2026-12-26
 
