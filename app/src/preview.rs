@@ -129,7 +129,7 @@ fn sample_ui() -> Ui {
         .map(|(i, &(name, count, c1, c2))| {
             let img = format!("sample:list{i}");
             ui.images.insert(img.clone(), cover(c1, c2));
-            Playlist { id: format!("p{i}"), uri: format!("spotify:playlist:p{i}"), name: name.into(), own: true, count, img, snapshot: String::new() }
+            Playlist { id: format!("p{i}"), uri: format!("spotify:playlist:p{i}"), name: name.into(), own: true, count, img, ..Default::default() }
         })
         .collect();
     ui.playlists = Some(lists);
@@ -149,6 +149,30 @@ fn sample_ui() -> Ui {
 }
 
 type State = (&'static str, fn(&mut Ui));
+
+/// Two playlists pinned.
+fn pins(ui: &mut Ui) {
+    for i in [3, 7] {
+        if let Some(pl) = ui.playlist(i).cloned() {
+            ui.arranged.toggle_pin(&pl);
+        }
+    }
+    ui.arrange();
+}
+
+/// Playlists pinned, with the pointer on one that isn't, and one being dragged.
+const ARRANGED: [State; 2] = [
+    ("pinned", |ui| {
+        pins(ui);
+        ui.hover = Some(Act::Pin(4));
+    }),
+    ("dragged", |ui| {
+        pins(ui);
+        ui.pressed = Some(Act::Playlist(3));
+        ui.pressed_at = (100.0, 195.0);
+        ui.pick_up(245.0);
+    }),
+];
 
 /// The search open with `text` typed, and the first `n` sample songs found.
 fn searching(ui: &mut Ui, text: &str, n: usize) {
@@ -563,6 +587,11 @@ pub fn run(dir: Option<&String>) {
             ui.view = View::Settings;
             ui.flags.keys = false;
         }));
+        results.push(flyout(&g, &dir, "settings-order", dark, |ui| {
+            pins(ui);
+            ui.shift(5, 3);
+            ui.view = View::Settings;
+        }));
         results.push(flyout(&g, &dir, "signedout", dark, |ui| {
             ui.status = Status::SignedOut;
             ui.remembered = false;
@@ -586,7 +615,9 @@ pub fn run(dir: Option<&String>) {
             }));
         }
         // Every other screen in glass.
-        let states: [State; 12] = [
+        let states: [State; 14] = [
+            ARRANGED[0],
+            ARRANGED[1],
             ("pressed", |ui| {
                 (ui.glow, ui.touched) = (1.0, (150.0, 218.0));
                 ui.hover = Some(Act::Playlist(4));
@@ -632,7 +663,7 @@ pub fn run(dir: Option<&String>) {
                 ui.allowing = true;
             }),
         ];
-        for (name, setup) in SEARCHES {
+        for (name, setup) in ARRANGED.into_iter().chain(SEARCHES) {
             results.push(flyout(&g, &dir, name, dark, |ui| {
                 ui.now = playing(false);
                 setup(ui);

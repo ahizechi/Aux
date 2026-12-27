@@ -166,6 +166,9 @@ pub enum Icon {
     Search,
     /// Empties the search box.
     Clear,
+    /// A drawing pin, for a playlist to pin; filled once it is.
+    Pin,
+    Pinned,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -536,6 +539,14 @@ impl<'a> Paint<'a> {
             Icon::Clear => {
                 crisp(&[(4.5, 4.5), (11.5, 11.5)]);
                 crisp(&[(11.5, 4.5), (4.5, 11.5)]);
+            }
+            Icon::Pin | Icon::Pinned => {
+                let head = [(5.5, 2.5), (10.5, 2.5), (10.0, 6.5), (12.0, 9.5), (4.0, 9.5), (6.0, 6.5), (5.5, 2.5)];
+                if i == Icon::Pinned {
+                    solid(&head.map(|(x, y)| (x * 1.5, y * 1.5)));
+                }
+                crisp(&head);
+                crisp(&[(8.0, 9.5), (8.0, 13.5)]);
             }
             Icon::Heart => {
                 // One side, from the point at the foot up and over to the dip; then its mirror.

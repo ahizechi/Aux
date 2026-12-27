@@ -13,7 +13,7 @@
 # One command per line on stdin; one JSON line back on stdout. Lines with "log" (a test copy's
 # stderr) or "exit" (a test copy ended) can come at any time.
 #   launch EXE<TAB>ARGS<TAB>K=V... | kill PID | mains | attach PID | show [again] | hide | tree | press ID
-#   focus ID | key VK | wheel NOTCHES | pixels X,Y... | quit | credread|credwrite|creddelete TARGET [VALUE]
+#   focus ID | key VK | altkey VK | wheel NOTCHES | pixels X,Y... | quit | credread|credwrite|creddelete TARGET [VALUE]
 #   taskbar | notaskbar | taskbar-restart | band PID | bandtree PID | bandpress PID ID | cover | detach PID | drag PID DX
 #   click PID AT | rclick PID | menu-pick | fileversion PATH | screen
 $ErrorActionPreference = 'Stop'
@@ -113,7 +113,7 @@ public static class AuxDriver {
     [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
 
     const uint WM_APP = 0x8000, WM_SHOW = WM_APP + 4, WM_MEDIAKEY = WM_APP + 5, WM_QUIT_APP = WM_APP + 7, WM_ACCESS_FOCUS = WM_APP + 10, WM_COLOUR = WM_APP + 11, WM_RUN = WM_APP + 99;
-    const uint WM_CLOSE = 0x0010, WM_KEYDOWN = 0x0100, WM_CHAR = 0x0102, WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
+    const uint WM_CLOSE = 0x0010, WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104, WM_CHAR = 0x0102, WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
     const uint WM_RBUTTONUP = 0x0205, WM_MOUSEWHEEL = 0x020A, MN_GETHMENU = 0x01E1, OBJID_CLIENT = 0xFFFFFFFC;
     const uint WS_POPUP = 0x80000000, WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_CLIPSIBLINGS = 0x04000000;
     const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10;
@@ -678,6 +678,7 @@ public static class AuxDriver {
             case "press": Root().accDoDefaultAction(int.Parse(arg)); return "{\"ok\":true}";
             case "focus": SendMessageW(panel, WM_ACCESS_FOCUS, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
             case "key": SendMessageW(panel, WM_KEYDOWN, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
+            case "altkey": SendMessageW(panel, WM_SYSKEYDOWN, (IntPtr)int.Parse(arg), (IntPtr)(1 << 29)); return "{\"ok\":true}";
             case "type":
                 foreach (string unit in args) SendMessageW(panel, WM_CHAR, (IntPtr)Convert.ToInt32(unit, 16), IntPtr.Zero);
                 return "{\"ok\":true}";

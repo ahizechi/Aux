@@ -112,7 +112,11 @@ pub fn set_u32(name: &str, v: u32) {
 }
 
 fn get_str(name: &str) -> String {
-    let mut buf = vec![0u16; 2048];
+    let mut len = 0u32;
+    unsafe {
+        let _ = RegGetValueW(HKEY_CURRENT_USER, &reg_key(), &HSTRING::from(name), RRF_RT_REG_SZ, None, None, Some(&mut len));
+    }
+    let mut buf = vec![0u16; len as usize / 2 + 1];
     let mut len = (buf.len() * 2) as u32;
     let ok = unsafe {
         RegGetValueW(HKEY_CURRENT_USER, &reg_key(), &HSTRING::from(name), RRF_RT_REG_SZ, None,
@@ -136,6 +140,15 @@ fn set_str(name: &str, v: &str) {
     }
 }
 
+/// Playlist ids, kept as one value with spaces between (Spotify's ids have none).
+pub fn list(name: &str) -> Vec<String> {
+    get_str(name).split_whitespace().map(String::from).collect()
+}
+
+pub fn set_list(name: &str, ids: &[String]) {
+    set_str(name, &ids.join(" "));
+}
+
 /// The display whose taskbar the widget was dragged to (band.rs), empty for the main one.
 pub fn band_display() -> String {
     get_str("BandDisplay")
@@ -154,7 +167,7 @@ pub fn set_client_id(id: &str) {
     set_str("ClientId", id);
 }
 
-fn delete_value(name: &str) {
+pub fn delete_value(name: &str) {
     unsafe {
         let mut key = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, &reg_key(), None, KEY_SET_VALUE, &mut key).is_ok() {

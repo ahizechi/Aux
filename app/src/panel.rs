@@ -10,6 +10,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
+use crate::arrange::Arrangement;
 use crate::field::{plain, Field};
 use crate::gfx::{self, rect, Align, Font, Gfx, Icon, Line, Paint, Rgb, Theme};
 use crate::{glass, look};
@@ -96,6 +97,8 @@ pub enum Act {
     AddSong,
     /// Open a playlist's songs.
     Playlist(usize),
+    /// Pin a playlist above the others, or unpin it.
+    Pin(usize),
     Back,
     PlayAll,
     ShuffleAll,
@@ -118,6 +121,8 @@ pub enum Act {
     CoverColour,
     /// Settings: the flyout is one sheet of glass over the screen behind it.
     Glass,
+    /// Settings: the playlists are in the user's own order (true) or as Spotify lists them.
+    Sort(bool),
     /// Settings: show the song's name and artist in the taskbar widget.
     BandText,
     /// Settings: start with Windows.
@@ -144,12 +149,21 @@ impl Act {
         matches!(self, Act::Playlist(_) | Act::Track(_) | Act::Own(_))
     }
 
+    /// The list row a control belongs to: a pin's playlist, or the row itself.
+    fn on_row(self) -> Option<Act> {
+        match self {
+            Act::Pin(i) => Some(Act::Playlist(i)),
+            a => a.row().then_some(a),
+        }
+    }
+
     /// The control's id for screen readers (MSAA child id): stable while the list changes.
     pub fn child_id(self) -> i32 {
         match self {
             Act::Playlist(i) => 100_000 + i as i32,
             Act::Track(i) => 200_000 + i as i32,
             Act::Own(i) => 300_000 + i as i32,
+            Act::Pin(i) => 400_000 + i as i32,
             Act::Theme(i) => 200 + i as i32,
             Act::Accent(i) => 300 + i as i32,
             Act::SignIn => 1,
@@ -182,6 +196,7 @@ impl Act {
             Act::SearchBox => 28,
             Act::ClearSearch => 29,
             Act::AllOwn => 30,
+            Act::Sort(custom) => 31 + i32::from(custom),
             // Not one of the controls: the flyout itself.
             Act::ScrollBar => 0,
         }
@@ -247,6 +262,8 @@ pub struct Playlist {
     pub img: String,
     /// Spotify's mark for this version of the playlist: another one means its songs changed.
     pub snapshot: String,
+    /// Its place in Spotify's order.
+    pub place: usize,
 }
 
 /// Whether a playlist address is the user's Liked Songs, which plays like a playlist but isn't one.
@@ -502,6 +519,19 @@ pub struct Flags {
     pub glass: bool,
 }
 
+/// A playlist being dragged to another place in the list.
+#[derive(Clone, Copy)]
+pub struct Carry {
+    pub from: usize,
+    /// Where it goes when let go.
+    pub to: usize,
+    /// The first and last places it can go.
+    span: (usize, usize),
+    /// How far down the row it is held, and where the pointer is.
+    hold: f32,
+    y: f32,
+}
+
 pub struct Ui {
     pub status: Status,
     pub status_msg: String,
@@ -509,6 +539,11 @@ pub struct Ui {
     pub remembered: bool,
     pub playlists: Option<Vec<Playlist>>,
     pub playlists_msg: Option<String>,
+    /// The order they are in.
+    pub arranged: Arrangement,
+    pub carry: Option<Carry>,
+    /// Where the mouse button went down.
+    pub pressed_at: (f32, f32),
     /// The account's Spotify plan as Spotify names it ("premium", "free"), once known.
     pub plan: String,
     pub tracks: HashMap<String, Tracks>,
@@ -583,6 +618,9 @@ impl Ui {
             remembered,
             playlists: None,
             playlists_msg: None,
+            arranged: Arrangement::default(),
+            carry: None,
+            pressed_at: (0.0, 0.0),
             plan: String::new(),
             tracks: HashMap::new(),
             search: Search::default(),
@@ -664,7 +702,8 @@ impl Ui {
     }
 
     /// Moves the keyboard focus to the next control (Tab) or the previous one (Shift+Tab),
-    /// wrapping round. The list counts once: Tab goes from its row to the next control.
+    /// wrapping round. The list counts once: Tab goes from its row, and that row's pin, to the next
+    /// control.
     pub fn move_focus(&mut self, backwards: bool) {
         self.keyboard = true;
         let mut order: Vec<Act> = Vec::new();
@@ -674,8 +713,10 @@ impl Ui {
                 if order.iter().any(|o| o.row()) {
                     continue;
                 }
-                let here = self.focus.filter(|f| f.row() && self.hits.iter().any(|h| h.1 == *f));
+                let here = self.focus.and_then(Act::on_row).filter(|f| self.hits.iter().any(|h| h.1 == *f));
                 order.push(here.unwrap_or(a));
+            } else if a.on_row().is_some_and(|row| !order.contains(&row)) {
+                continue; // another row's pin
             } else {
                 order.push(a);
             }
@@ -715,7 +756,7 @@ impl Ui {
     fn row_place(&self, a: Act) -> Option<(f32, f32)> {
         let nth = |n: usize| (INSET + n as f32 * SONG_ROW, SONG_ROW);
         match (a, self.view) {
-            (Act::Playlist(i), _) => Some((INSET + i as f32 * ROW, ROW)),
+            (Act::Playlist(i) | Act::Pin(i), _) => Some((INSET + i as f32 * ROW, ROW)),
             (Act::Own(j), _) => Some((self.search.parts().0 + j as f32 * SONG_ROW, SONG_ROW)),
             (Act::Track(j), View::Search) => Some((self.search.parts().2 + j as f32 * SONG_ROW, SONG_ROW)),
             (Act::Track(j), _) if self.sifted() => self.search.hits.iter().position(|&h| h == j).map(nth),
@@ -727,7 +768,7 @@ impl Ui {
     /// Up and Down on a list row: the row above or below (skipping songs that can't play), and
     /// from the first row to the search box. False when the focus isn't on a row.
     pub fn move_row(&mut self, up: bool) -> bool {
-        let Some(a) = self.focus.filter(|a| a.row()) else { return false };
+        let Some(a) = self.focus.and_then(Act::on_row) else { return false };
         self.keyboard = true;
         let rows = self.rows();
         let next = match rows.iter().position(|r| *r == a) {
@@ -740,6 +781,82 @@ impl Ui {
         }
         self.reveal_focus();
         true
+    }
+
+    /// Puts the playlists in order again after a change to it, the focus staying on its playlist.
+    pub fn arrange(&mut self) {
+        let Some(lists) = self.playlists.as_mut() else { return };
+        let on = match self.focus {
+            Some(Act::Playlist(i) | Act::Pin(i)) => lists.get(i).map(|p| p.id.clone()),
+            _ => None,
+        };
+        self.arranged.sort(lists);
+        if let Some(at) = on.and_then(|id| lists.iter().position(|p| p.id == id)) {
+            self.focus = Some(if matches!(self.focus, Some(Act::Pin(_))) { Act::Pin(at) } else { Act::Playlist(at) });
+            if self.keyboard {
+                self.reveal_focus();
+            }
+        }
+    }
+
+    /// Moves the playlist at `from` to `to`.
+    pub fn shift(&mut self, from: usize, to: usize) {
+        if let Some(lists) = &self.playlists {
+            self.arranged.shift(lists, from, to);
+            self.arrange();
+        }
+    }
+
+    /// The place above or below the playlist the focus is on, if it can go there, and its own.
+    pub fn next_place(&self, up: bool) -> Option<(usize, usize)> {
+        let Some(Act::Playlist(i)) = self.focus.filter(|_| self.view == View::Main) else { return None };
+        let (first, last) = self.arranged.span(self.playlists.as_ref()?, i)?;
+        let to = if up { i.checked_sub(1)? } else { i + 1 };
+        (first..=last).contains(&to).then_some((i, to))
+    }
+
+    /// Picks up the playlist the mouse button went down on, once the pointer, now at `y`, has moved
+    /// far enough up or down to mean it.
+    pub fn pick_up(&mut self, y: f32) -> bool {
+        const SLOP: f32 = 5.0;
+        let Some(Act::Playlist(from)) = self.pressed.filter(|_| self.view == View::Main) else { return false };
+        let down = self.pressed_at.1;
+        if (y - down).abs() < SLOP {
+            return false;
+        }
+        let Some(span) = self.playlists.as_ref().and_then(|l| self.arranged.span(l, from)) else { return false };
+        let hold = (down - self.list_top - INSET + self.scroll - from as f32 * ROW).clamp(0.0, ROW);
+        self.carry = Some(Carry { from, to: from, span, hold, y });
+        self.pressed = None;
+        self.hover = None;
+        self.goal = None;
+        self.carry_to(y);
+        true
+    }
+
+    /// The pointer is at `y` with a playlist held: finds the place under it.
+    pub fn carry_to(&mut self, y: f32) {
+        let (top, scroll) = (self.list_top + INSET, self.scroll);
+        if let Some(c) = &mut self.carry {
+            c.y = y;
+            let middle = y - c.hold + ROW / 2.0 - top + scroll;
+            c.to = ((middle / ROW).max(0.0) as usize).clamp(c.span.0, c.span.1);
+        }
+    }
+
+    /// With a playlist held near the top or bottom of the list, scrolls it that way for one frame
+    /// (`dt` seconds). Returns true while it is moving.
+    pub fn carry_step(&mut self, dt: f32) -> bool {
+        const EDGE_ZONE: f32 = 24.0;
+        const SPEED: f32 = 360.0; // units a second, with the pointer at the edge or past it
+        let Some(c) = self.carry else { return false };
+        let above = self.list_top + EDGE_ZONE - c.y;
+        let below = c.y - (self.list_top + self.list_height - EDGE_ZONE);
+        let pull = if above > 0.0 { -above } else { below.max(0.0) };
+        let before = self.scroll;
+        self.scroll = (before + (pull / EDGE_ZONE).clamp(-1.0, 1.0) * SPEED * dt).clamp(0.0, self.max_scroll());
+        self.carry_to(c.y);
+        self.scroll != before
     }
 
     /// Whether the search box is open: on its own screen, or over the playlist open.
@@ -1000,6 +1117,11 @@ impl Ui {
                 }
                 (name, Button, None)
             }
+            // Whether it is pinned is its state.
+            Act::Pin(i) => {
+                let pl = self.playlist(i);
+                (format!("Pin {}", pl.map_or("playlist", |p| &p.name)), Toggle(pl.is_some_and(|p| self.arranged.pinned(p))), None)
+            }
             Act::Track(j) => {
                 let Some((tr, playing)) = self.song(j) else { return (s("Song"), Button, None) };
                 let mut name = if tr.artists.is_empty() { tr.name.clone() } else { format!("{} by {}", tr.name, tr.artists) };
@@ -1035,6 +1157,7 @@ impl Ui {
             }
             Act::CoverColour => (s("Cover colour"), Toggle(self.flags.cover_colour), None),
             Act::Glass => (s("Glass"), Toggle(self.flags.glass), None),
+            Act::Sort(custom) => (s(if custom { "Sort by custom order" } else { "Sort by recent" }), Choice(self.arranged.custom == custom), None),
             Act::BandText => (s("Song title"), Toggle(self.flags.band_text), None),
             Act::Startup => (s("Startup"), Toggle(self.flags.startup), None),
             Act::MediaKeys => (s("Media keys"), Toggle(self.flags.keys), None),
@@ -1669,46 +1792,86 @@ impl Ui {
         let soft = self.clip_list(p, clip);
         let first = ((self.scroll - INSET) / ROW).floor().max(0.0) as usize;
         let last = (((self.scroll + self.list_height) / ROW).ceil() as usize + 1).min(n);
-        for i in first..last {
-            let Some(pl) = self.playlist(i).cloned() else { break };
-            let y = top + INSET + i as f32 * ROW - self.scroll;
-            let row = rect(INSET, y, WIDTH - INSET * 2.0, ROW);
-            self.wash(p, t, row, Act::Playlist(i));
-            let cover = rect(EDGE, y + (ROW - SLOT) / 2.0, SLOT, SLOT);
-            match self.image(p, &pl.img, SLOT) {
-                Some(b) => p.image(&b, cover, R_SMALL),
-                None => {
-                    p.fill(cover, R_SMALL, t.track, t.solid);
-                    // No cover at all (an empty playlist), rather than one still on its way.
-                    if is_liked(&pl.uri) {
-                        p.icon(Icon::Heart, cover.left + SLOT / 2.0, y + ROW / 2.0, ICON, t.muted);
-                    } else if pl.img.is_empty() {
-                        p.icon(Icon::Note, cover.left + SLOT / 2.0, y + ROW / 2.0, 14.0, t.faint);
-                    }
+        for at in first..last {
+            // While one is dragged, the others make room for it where it would go.
+            let i = match self.carry {
+                Some(c) if at == c.to => continue,
+                Some(c) => {
+                    let i = if at > c.to { at - 1 } else { at };
+                    if i >= c.from { i + 1 } else { i }
                 }
-            }
-            let playing = self.now.active && self.now.ctx == pl.uri;
-            let right = row.right - 8.0;
-            let side = if playing {
-                p.icon(Icon::Bars, right - 6.0, y + ROW / 2.0, 12.0, t.accent_text);
-                12.0
-            } else if pl.count >= 0 {
-                let c = thousands(pl.count as u64);
-                let w = p.g.measure(&c, Font::Small, 100.0).0.ceil();
-                p.text(&c, Font::Small, rect(right - w - 2.0, y, w + 2.0, ROW), t.faint, Align::Right, true);
-                w
-            } else {
-                0.0
+                None => at,
             };
-            let tx = TEXT_X;
-            // One accent mark per row: the bars; the name stays in the text colour.
-            p.text(&pl.name, Font::Body, rect(tx, y, right - side - 12.0 - tx, ROW), t.text, Align::Left, true);
-            if row.bottom > clip.top && row.top < clip.bottom {
-                self.add(clip_rect(row, clip), Act::Playlist(i));
-            }
+            let y = top + INSET + at as f32 * ROW - self.scroll;
+            self.list_row(p, t, clip, i, y);
         }
         p.unclip_soft(soft);
+        if let Some(c) = self.carry {
+            let y = (c.y - c.hold).min(bottom - ROW).max(top);
+            self.popover(p, t, rect(INSET, y, WIDTH - INSET * 2.0, ROW));
+            self.list_row(p, t, clip, c.from, y);
+        }
         self.scrollbar(p, t);
+    }
+
+    /// The playlist at `i`, drawn at `y`: its cover and name, then how many songs it has (or the bars
+    /// when it is playing), with a pin before that if it is pinned. Under the pointer or the
+    /// keyboard's focus the button to pin or unpin it takes their place.
+    fn list_row(&mut self, p: &Paint, t: &Theme, clip: D2D_RECT_F, i: usize, y: f32) {
+        let Some(pl) = self.playlist(i).cloned() else { return };
+        let (act, pin) = (Act::Playlist(i), Act::Pin(i));
+        let row = rect(INSET, y, WIDTH - INSET * 2.0, ROW);
+        self.wash(p, t, row, if self.hot(pin) { pin } else { act });
+        let cover = rect(EDGE, y + (ROW - SLOT) / 2.0, SLOT, SLOT);
+        match self.image(p, &pl.img, SLOT) {
+            Some(b) => p.image(&b, cover, R_SMALL),
+            None => {
+                p.fill(cover, R_SMALL, t.track, t.solid);
+                // No cover at all (an empty playlist), rather than one still on its way.
+                if is_liked(&pl.uri) {
+                    p.icon(Icon::Heart, cover.left + SLOT / 2.0, y + ROW / 2.0, ICON, t.muted);
+                } else if pl.img.is_empty() {
+                    p.icon(Icon::Note, cover.left + SLOT / 2.0, y + ROW / 2.0, 14.0, t.faint);
+                }
+            }
+        }
+        let playing = self.now.active && self.now.ctx == pl.uri;
+        let can_pin = !is_liked(&pl.uri);
+        let pinned = can_pin && self.arranged.pinned(&pl);
+        let at_it = |a: Option<Act>| a == Some(act) || a == Some(pin);
+        let button = can_pin && self.carry.is_none() && (at_it(self.hover) || self.keyboard && at_it(self.focus));
+        let spot = icon_box(ROW_END - ICON / 2.0, y + ROW / 2.0);
+        let right = if button { spot.left - 4.0 } else { row.right - 8.0 };
+        let mut side = if playing {
+            p.icon(Icon::Bars, right - 6.0, y + ROW / 2.0, 12.0, t.accent_text);
+            12.0
+        } else if pl.count >= 0 && !button {
+            let c = thousands(pl.count as u64);
+            let w = p.g.measure(&c, Font::Small, 100.0).0.ceil();
+            p.text(&c, Font::Small, rect(right - w - 2.0, y, w + 2.0, ROW), t.faint, Align::Right, true);
+            w
+        } else {
+            0.0
+        };
+        if pinned && !button {
+            side += if side > 0.0 { 8.0 } else { 0.0 };
+            p.icon(Icon::Pinned, right - side - 6.0, y + ROW / 2.0, 12.0, t.faint);
+            side += 12.0;
+        }
+        let tx = TEXT_X;
+        // One accent mark per row: the bars; the name stays in the text colour.
+        p.text(&pl.name, Font::Body, rect(tx, y, right - side - 12.0 - tx, ROW), t.text, Align::Left, true);
+        if row.bottom > clip.top && row.top < clip.bottom {
+            self.add(clip_rect(row, clip), act);
+            if button {
+                self.wash(p, t, spot, pin);
+                p.icon(if pinned { Icon::Pinned } else { Icon::Pin }, ROW_END - ICON / 2.0, y + ROW / 2.0, ICON, if self.hot(pin) { t.text } else { t.muted });
+            }
+            // There for a screen reader on every row, drawn or not.
+            if can_pin && spot.bottom > clip.top && spot.top < clip.bottom {
+                self.add(clip_rect(spot, clip), pin);
+            }
+        }
     }
 
     fn songs(&mut self, p: &Paint, t: &Theme, i: usize, top: f32, bottom: f32) {
@@ -2148,35 +2311,36 @@ impl Ui {
     /// options and the account. They are centred above the version and Quit, which are pinned to
     /// the foot of the flyout (as tall as on the playlists screen).
     fn settings(&mut self, p: &Paint, t: &Theme, top: f32, bottom: f32) {
-        const ROW_H: f32 = 34.0;
         let account = self.account();
+        const ROW_H: f32 = 31.0;
         let rule_h = INSET + 1.0 + INSET;
-        let rows = ROW_H * if account { 8.0 } else { 7.0 } + rule_h;
+        let rows = ROW_H * if account { 9.0 } else { 8.0 } + rule_h;
         let room = bottom - HEADER - 1.0 - top;
         let mut y = top + ((room - rows) / 2.0).max(INSET).round();
         let label = |s: &str, y: f32, w: f32| p.text(s, Font::Body, rect(EDGE, y, w, ROW_H), t.text, Align::Left, true);
 
-        // Theme: the three words, the chosen one on a soft pill; no boxed track.
-        label("Theme", y, 100.0);
-        let names = ["System", "Light", "Dark"];
-        let widths: Vec<f32> = names.iter().map(|n| p.g.measure(n, Font::Label, 100.0).0.ceil() + 16.0).collect();
-        // The last word ends on the margin; its pill, like every hover fill, reaches 8 past it.
-        const GAP: f32 = 4.0;
-        let mut x = ROW_END + 8.0 - widths.iter().sum::<f32>() - GAP * 2.0;
-        for (i, (name, w)) in names.iter().zip(&widths).enumerate() {
-            let r = rect(x, y + (ROW_H - 28.0) / 2.0, *w, 28.0);
-            let act = Act::Theme(i as u8);
-            let on = self.flags.theme == i as u8;
-            if on {
-                p.fill(r, R_CTRL, t.track, t.solid);
-            } else {
-                self.wash(p, t, r, act);
+        // A few words to choose from, the chosen one on a soft pill; no boxed track.
+        let words = |ui: &mut Ui, y: f32, text: &str, choices: &[(&str, Act, bool)]| {
+            label(text, y, 100.0);
+            let widths: Vec<f32> = choices.iter().map(|c| p.g.measure(c.0, Font::Label, 100.0).0.ceil() + 16.0).collect();
+            // The last word ends on the margin; its pill, like every hover fill, reaches 8 past it.
+            const GAP: f32 = 4.0;
+            let mut x = ROW_END + 8.0 - widths.iter().sum::<f32>() - GAP * (choices.len() - 1) as f32;
+            for (&(name, act, on), w) in choices.iter().zip(&widths) {
+                let r = rect(x, y + (ROW_H - 28.0) / 2.0, *w, 28.0);
+                if on {
+                    p.fill(r, R_CTRL, t.track, t.solid);
+                } else {
+                    ui.wash(p, t, r, act);
+                }
+                let ink = if on || ui.hot(act) { t.text } else { t.muted };
+                p.text(name, Font::Label, r, ink, Align::Center, true);
+                ui.add(r, act);
+                x += w + GAP;
             }
-            let ink = if on || self.hot(act) { t.text } else { t.muted };
-            p.text(name, Font::Label, r, ink, Align::Center, true);
-            self.add(r, act);
-            x += w + GAP;
-        }
+        };
+        let theme = self.flags.theme;
+        words(self, y, "Theme", &[("System", Act::Theme(0), theme == 0), ("Light", Act::Theme(1), theme == 1), ("Dark", Act::Theme(2), theme == 2)]);
         y += ROW_H;
 
         // Accent: squares like the tick boxes under them, the chosen one ticked.
@@ -2212,6 +2376,11 @@ impl Ui {
         y += INSET;
         p.fill(rect(EDGE, y, WIDTH - EDGE * 2.0, 1.0), 0.0, t.line, t.solid);
         y += 1.0 + INSET;
+
+        // How the playlists are listed.
+        let custom = self.arranged.custom;
+        words(self, y, "Sort", &[("Recent", Act::Sort(false), !custom), ("Custom", Act::Sort(true), custom)]);
+        y += ROW_H;
 
         let ticks = [
             // Short labels: "Song title" is the song's title on the taskbar widget.

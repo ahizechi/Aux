@@ -4,6 +4,13 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- Pin playlists: point at one and click the pin beside it, and it stays at the top of the list, under Liked Songs.
+- Put your playlists in any order: drag them, or press Alt with the up and down arrow keys. **Sort** in Settings
+  switches between **Recent**, the order Spotify lists them in, and **Custom**, your own. Your playlists in Spotify don't
+  change.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

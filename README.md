@@ -78,6 +78,11 @@ was written), and each of them needs Premium. Or they can make their own app the
   drag the progress bar to jump, and click the speaker for the volume.
 - **Liked Songs:** they come first in the list, and play and shuffle like a playlist. If you signed in before Aux had
   them, open Liked Songs and click **Allow in browser** to see the songs. You can play them without that.
+- **Pin a playlist:** point at it and click the pin on its right. Pinned playlists stay at the top, under Liked Songs.
+  Click the pin again to unpin.
+- **Arrange your playlists:** drag a playlist up or down the list. Pinned playlists move among themselves, and the
+  others below them. This turns on the **Custom** sort in Settings. Playlists you add later show above your order until you
+  move them. Only Aux's list changes, not Spotify's.
 - **Add a song to your playlist:** when a playlist of yours ends, Spotify carries on with songs it picks. Click the
   **+** beside the speaker to add the one playing to the end of that playlist. If you signed in before Aux had this
   button, your browser asks once whether Aux may change your playlists.
@@ -86,9 +91,10 @@ was written), and each of them needs Premium. Or they can make their own app the
   display's taskbar. For that, turn on **Show my taskbar on all displays** in Windows' Settings, under Personalisation,
   Taskbar, Taskbar behaviours. If that display is unplugged, the player waits on the main taskbar.
 - **Keyboard:** your keyboard's media keys work while Aux is signed in. In the panel, **Tab** moves between
-  controls, **Enter** or **Space** presses one, the arrow keys move through lists and adjust the progress bar and
+  controls, **Enter** or **Space** presses one, the arrow keys move through lists (with **Alt**, up and down move the playlist itself) and adjust the progress bar and
   volume, and **Esc** goes back or closes the panel. Screen readers can read the panel and the player on the taskbar.
-- **Settings** (the sliders button at the top): choose a light or dark look and a colour, then tick or untick:
+- **Settings** (the sliders button at the top): choose a light or dark look and a colour, and how to **sort** your playlists: **Recent**
+  (the order Spotify lists them in) or **Custom** (your own order). Pinned ones come first either way. Then tick or untick:
   - **Cover colour:** the panel takes its colours from the cover of the song playing, in place of the colour you chose.
   - **Glass:** the whole panel is a sheet of glass, with your desktop showing softly through it. To do this Aux takes a
     picture of the screen behind the panel as it opens. It is only ever in memory, and is gone when the panel closes.
@@ -96,7 +102,8 @@ was written), and each of them needs Premium. Or they can make their own app the
   - **Startup:** start Aux with Windows.
   - **Media keys:** let Aux take the keyboard's play, pause, next and previous keys.
 
-Make or arrange playlists in Spotify on your phone or the web, and they show up in Aux.
+Make playlists in Spotify on your phone or the web, and they show up in Aux, in Spotify's order unless you arrange them
+yourself.
 
 ## Updates
 
@@ -113,7 +120,8 @@ you.
   or saves the audio.
 - What you type in the search goes to Spotify, a moment after you stop typing. Aux forgets it, and the songs it found,
   when you leave the search or close the panel. Only album covers may stay in the web player's cache for a while.
-- Your Client ID, volume and settings are kept in the Windows registry on your PC.
+- Your Client ID, volume, settings, and which playlists you pinned and their order are kept in the Windows registry on
+  your PC. Signing out forgets the pins and the order.
 
 ## Uninstall
 

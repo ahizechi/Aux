@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod access;
+mod arrange;
 mod auth;
 mod band;
 mod engine;
@@ -471,6 +472,7 @@ fn show_panel(app: &mut App) {
 }
 
 fn hide_panel(app: &mut App) {
+    put_back(app);
     app.canvas = None; // released while hidden, and the picture of the screen with it
     app.ui.sheet = None;
     app.ui.drop_bitmaps();
@@ -681,7 +683,7 @@ fn wheel_step(app: &App) -> f32 {
 
 /// Hover follows the list as it moves under a still pointer.
 fn hover_at_cursor(app: &mut App) {
-    if app.ui.drag.is_some() {
+    if app.ui.drag.is_some() || app.ui.carry.is_some() {
         return;
     }
     let s = app.ui.scale.max(0.1);
@@ -692,6 +694,16 @@ fn hover_at_cursor(app: &mut App) {
         } else {
             None
         };
+    }
+}
+
+/// Lets go of a playlist being dragged, leaving it where it was.
+fn put_back(app: &mut App) {
+    if app.ui.carry.take().is_some() {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        invalidate(app.panel);
     }
 }
 
@@ -972,6 +984,9 @@ fn box_key(app: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) -> bool {
 /// A character typed in the flyout. Letters go to the search box from anywhere a list shows, opening
 /// it first; Space stays play and pause until the box is in use.
 fn panel_char(app: &mut App, unit: u16) {
+    if app.ui.carry.is_some() {
+        return;
+    }
     let text = unit >= 0x20 && unit != 0x7F;
     if !app.ui.editing() {
         let searches = app.ui.searchable() && !app.ui.vol_open;
@@ -1090,7 +1105,7 @@ fn draw(app: &mut App) {
         // A glide moves on by the time since the last frame.
         let dt = app.glide_at.elapsed().as_secs_f32().min(0.05);
         app.glide_at = Instant::now();
-        let gliding = app.ui.glide_step(dt);
+        let gliding = app.ui.glide_step(dt) | app.ui.carry_step(dt);
         // With Windows' animations off, the light under a press changes at once.
         let changing = app.ui.glow_step(if animations_on() { dt } else { 1.0 });
         if gliding {
@@ -1448,6 +1463,7 @@ fn on_engine(app: &mut App, raw: &str) {
                         app.ui.status = Status::SignedOut;
                     }
                     app.ui.remembered = false;
+                    put_back(app);
                     app.ui.playlists = None;
                     app.ui.tracks.clear();
                     end_search(app);
@@ -1542,10 +1558,12 @@ fn on_engine(app: &mut App, raw: &str) {
                         View::Playlist(i) => app.ui.playlist(i).map(|p| p.id.clone()),
                         _ => None,
                     };
+                    put_back(app); // the places it was dragged among are no more
                     let before = app.ui.playlists.replace(
                         items
                             .iter()
-                            .map(|p| Playlist {
+                            .enumerate()
+                            .map(|(place, p)| Playlist {
                                 id: text(p, "id"),
                                 uri: text(p, "uri"),
                                 name: text(p, "name"),
@@ -1553,9 +1571,11 @@ fn on_engine(app: &mut App, raw: &str) {
                                 count: p.get("count").and_then(Value::f64).map(|n| n as i64).unwrap_or(-1),
                                 img: text(p, "img"),
                                 snapshot: text(p, "snapshot"),
+                                place,
                             })
                             .collect(),
                     );
+                    app.ui.arrange();
                     // Songs changed elsewhere (on a phone, say) are loaded again when next needed.
                     for p in app.ui.playlists.iter().flatten() {
                         if before.iter().flatten().any(|b| b.id == p.id && b.snapshot != p.snapshot) {
@@ -1879,6 +1899,13 @@ fn act(app: &mut App, a: Act) {
             app.ui.view = View::Playlist(i);
             load_tracks(app, i);
         }
+        Act::Pin(i) => {
+            if let Some(pl) = app.ui.playlist(i).cloned() {
+                app.ui.arranged.toggle_pin(&pl);
+                app.ui.arrange();
+                app.ui.arranged.save();
+            }
+        }
         Act::Search => {
             if let View::Playlist(_) = app.ui.view {
                 app.ui.songs_scroll = app.ui.scroll;
@@ -1952,6 +1979,11 @@ fn act(app: &mut App, a: Act) {
             store::set_u32("Glass", app.ui.flags.glass as u32);
             remake(app);
         }
+        Act::Sort(custom) => {
+            app.ui.arranged.custom = custom;
+            app.ui.arrange();
+            app.ui.arranged.save();
+        }
         Act::BandText => {
             app.ui.flags.band_text = !app.ui.flags.band_text;
             store::set_u32("BandText", app.ui.flags.band_text as u32);
@@ -1972,6 +2004,7 @@ fn act(app: &mut App, a: Act) {
             store::set_refresh_token(None);
             store::LastPlayed::forget();
             app.last = None;
+            app.ui.arranged.forget();
             app.ui.remembered = false;
             engine::send("{\"t\":\"signOut\"}".into());
         }
@@ -2034,6 +2067,13 @@ fn set_volume(app: &mut App, v: f32) {
 /// End go to the first and last control; Escape closes the volume pop-up, empties the search box,
 /// goes back or hides. While the search box has the focus its own keys come first.
 fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) {
+    // With a playlist held, only Esc does anything: it puts it back.
+    if a.ui.carry.is_some() {
+        if key == VK_ESCAPE {
+            put_back(a);
+        }
+        return;
+    }
     if a.ui.editing() && !a.ui.vol_open && box_key(a, key, shift, ctrl) {
         return;
     }
@@ -2104,6 +2144,15 @@ fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) {
         _ => return,
     }
     invalidate(a.panel);
+}
+
+/// Moves a playlist to another place in the list, and keeps it there.
+fn move_playlist(app: &mut App, from: usize, to: usize) {
+    if from != to {
+        app.ui.shift(from, to);
+        app.ui.arranged.save();
+    }
+    invalidate(app.panel);
 }
 
 fn finish_drag(app: &mut App) {
@@ -2415,6 +2464,16 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         invalidate(hwnd);
                         return;
                     }
+                    if a.ui.carry.is_some() {
+                        a.ui.carry_to(y);
+                        invalidate(hwnd);
+                        return;
+                    }
+                    if wparam.0 & 1 != 0 && a.ui.pick_up(y) {
+                        SetCapture(hwnd);
+                        invalidate(hwnd);
+                        return;
+                    }
                     if a.ui.grab.is_some() {
                         a.ui.drag_bar(y);
                         invalidate(hwnd);
@@ -2471,6 +2530,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     // clicked, so Tab goes on from there).
                     a.ui.keyboard = false;
                     a.ui.touched = (x, y);
+                    a.ui.pressed_at = (x, y);
                     if let Some(h) = a.ui.hit(x, y).filter(|h| *h != Act::ScrollBar) {
                         a.ui.focus = Some(h);
                     }
@@ -2515,6 +2575,14 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         finish_drag(a);
                         return;
                     }
+                    if a.ui.carry.is_some() {
+                        a.ui.carry_to(y);
+                        if let Some(c) = a.ui.carry.take() {
+                            let _ = ReleaseCapture();
+                            move_playlist(a, c.from, c.to);
+                        }
+                        return;
+                    }
                     if a.ui.grab.take().is_some() {
                         let _ = ReleaseCapture();
                         a.ui.hover = a.ui.hit(x, y);
@@ -2537,6 +2605,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             WM_CAPTURECHANGED => {
                 with(|a| {
                     a.ui.search.selecting = false;
+                    put_back(a);
                     if a.ui.grab.take().is_some() {
                         invalidate(hwnd);
                     }
@@ -2569,6 +2638,20 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 with(|a| panel_key(a, key, shift, ctrl));
                 LRESULT(0)
+            }
+            // Alt with Up or Down moves the playlist the focus is on. Windows is still told, or letting
+            // go of Alt alone would open the window's menu.
+            WM_SYSKEYDOWN => {
+                let key = VIRTUAL_KEY(wparam.0 as u16);
+                if matches!(key, VK_UP | VK_DOWN) {
+                    with(|a| {
+                        if let Some((from, to)) = a.ui.next_place(key == VK_UP).filter(|_| a.ui.carry.is_none()) {
+                            a.ui.keyboard = true;
+                            move_playlist(a, from, to);
+                        }
+                    });
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CHAR => {
                 with(|a| panel_char(a, wparam.0 as u16));
@@ -2882,6 +2965,7 @@ fn main() {
             access: access::Announcements::default(),
             update: updating::State::default(),
         };
+        app.ui.arranged = arrange::Arrangement::load();
         if updating::offered() {
             app.ui.updates = panel::Updates::Idle;
             updating::schedule(main);
