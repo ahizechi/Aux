@@ -82,7 +82,9 @@ was written), and each of them needs Premium. Or they can make their own app the
   **+** beside the speaker to add the one playing to the end of that playlist. If you signed in before Aux had this
   button, your browser asks once whether Aux may change your playlists.
 - **On the taskbar:** previous, play or pause and next work without opening the panel. With nothing playing, the
-  play button starts the playlist you played last. Drag the player to move it along the taskbar.
+  play button starts the playlist you played last. Drag the player to move it along the taskbar, or onto another
+  display's taskbar. For that, turn on **Show my taskbar on all displays** in Windows' Settings, under Personalisation,
+  Taskbar, Taskbar behaviours. If that display is unplugged, the player waits on the main taskbar.
 - **Keyboard:** your keyboard's media keys work while Aux is signed in. In the panel, **Tab** moves between
   controls, **Enter** or **Space** presses one, the arrow keys move through lists and adjust the progress bar and
   volume, and **Esc** goes back or closes the panel. Screen readers can read the panel and the player on the taskbar.

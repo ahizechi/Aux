@@ -50,8 +50,9 @@ The test copies run on a Windows desktop of their own that is never shown, so no
 focus stays where it is; after each test the suite checks that no test window reached your desktop. That desktop
 has a stand-in taskbar (a `Shell_TrayWnd` window with buttons, a notification area and Windows 11's full-width
 content layer) for the taskbar player's tests: where it sits, clicks, dragging, restarts, the taskbar's content
-coming in front of it, being taken out of the taskbar, Explorer making the taskbar again, and its Quit menu. The
-updater's tests run a copy as the installed one and update it from a local folder standing in for GitHub, with a
+coming in front of it, being taken out of the taskbar, Explorer making the taskbar again, and its Quit menu. Tests
+for another display's taskbar (`Shell_SecondaryTrayWnd`) put a second stand-in there, and are skipped on a PC with
+one display. The updater's tests run a copy as the installed one and update it from a local folder standing in for GitHub, with a
 release signed by a key made for the test. The fake Spotify can also carry on with songs of its own after a playlist
 ends, for the tests of the player's plus button.
 
@@ -81,8 +82,8 @@ taskbar and the real Spotify behave: the taskbar and Spotify are stand-ins.
   in: `/setup` asks for the Client ID, and `/login` receives Spotify's reply. The refresh token is a Windows
   Credential Manager generic credential named `Aux/SpotifyRefreshToken`; settings and the Client ID live under
   `HKEY_CURRENT_USER\Software\Aux`.
-- The taskbar player is a layered child window of the taskbar that keeps to free space; the taskbar's buttons are
-  found with UI Automation on a worker thread. A tray icon stands in when the taskbar can't host it.
+- The taskbar player is a layered child window of the taskbar, the main one or another display's, that keeps to free
+  space; the taskbar's buttons are found with UI Automation on a worker thread. A tray icon stands in when the taskbar can't host it.
 - Updates come from this repository's latest GitHub release, without GitHub's API. Every 10 minutes the app reads
   where `github.com/<repo>/releases/latest` redirects; when that tag is newer it downloads the release's
   executable, `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` together and installs it, so every release reaches every
