@@ -244,6 +244,55 @@ const SEARCHES: [State; 15] = [
     }),
 ];
 
+/// The keyboard shortcuts screen in each of its states.
+const SHORTCUTS: [State; 8] = [
+    ("shortcuts-none", |ui| ui.view = View::Shortcuts),
+    ("shortcuts", |ui| {
+        some_shortcuts(ui, false);
+        ui.hover = Some(Act::Shortcut(1));
+    }),
+    ("shortcuts-recording", |ui| {
+        some_shortcuts(ui, false);
+        ui.shortcuts.record(1);
+    }),
+    // Every modifier held so far, for one that has no keys yet.
+    ("shortcuts-held", |ui| {
+        some_shortcuts(ui, false);
+        ui.shortcuts.sample(1, 0, false);
+        ui.shortcuts.record(1);
+        ui.shortcuts.sample_recording(0xF, None);
+    }),
+    ("shortcuts-error", |ui| {
+        some_shortcuts(ui, false);
+        ui.shortcuts.record(1);
+        ui.shortcuts.sample_recording(0, Some("Play or pause already uses Ctrl+Alt+Shift+F13."));
+        ui.keyboard = true;
+        ui.focus = Some(Act::Shortcut(1));
+    }),
+    ("shortcuts-unavailable", |ui| some_shortcuts(ui, true)),
+    // A key whose name (the number pad's Del) leaves no room for the caps.
+    ("shortcuts-long", |ui| {
+        some_shortcuts(ui, false);
+        ui.shortcuts.sample(0, 0xF6E, false);
+        ui.shortcuts.record(3);
+        ui.hover = Some(Act::ClearShortcut(3));
+    }),
+    // The way in to them, in Settings, under the pointer.
+    ("shortcuts-row", |ui| {
+        ui.view = View::Settings;
+        ui.hover = Some(Act::Shortcuts);
+    }),
+];
+
+/// Shortcuts from the shortest name to the longest, some of them another program's if `refused`.
+fn some_shortcuts(ui: &mut Ui, refused: bool) {
+    ui.view = View::Shortcuts;
+    // Ctrl+Alt+P, Ctrl+Alt+Right, F9, and Page Up and Down with every modifier but one or all.
+    for (i, keys) in [0x350, 0x327, 0x078, 0x721, 0xF22].into_iter().enumerate() {
+        ui.shortcuts.sample(i, keys, refused && (i == 1 || i == 3));
+    }
+}
+
 fn playing(paused: bool) -> Playing {
     Playing {
         active: true,
@@ -632,13 +681,13 @@ pub fn run(dir: Option<&String>) {
                 ui.allowing = true;
             }),
         ];
-        for (name, setup) in SEARCHES {
+        for (name, setup) in SEARCHES.into_iter().chain(SHORTCUTS) {
             results.push(flyout(&g, &dir, name, dark, |ui| {
                 ui.now = playing(false);
                 setup(ui);
             }));
         }
-        for (name, setup) in states.into_iter().chain(SEARCHES) {
+        for (name, setup) in states.into_iter().chain(SEARCHES).chain(SHORTCUTS) {
             results.push(flyout(&g, &dir, &format!("glass-{name}"), dark, |ui| {
                 ui.now = playing(false);
                 ui.flags.glass = true;
@@ -664,6 +713,10 @@ pub fn run(dir: Option<&String>) {
                 results.push(flyout(&g, &dir, &format!("{name}-settings"), dark, |ui| {
                     on(ui);
                     ui.view = View::Settings;
+                }));
+                results.push(flyout(&g, &dir, &format!("{name}-shortcuts"), dark, |ui| {
+                    on(ui);
+                    some_shortcuts(ui, true);
                 }));
             }
         }

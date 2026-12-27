@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 use crate::field::{plain, Field};
 use crate::gfx::{self, rect, Align, Font, Gfx, Icon, Line, Paint, Rgb, Theme};
+use crate::shortcuts::{self, Shortcuts};
 use crate::{glass, look};
 
 pub const WIDTH: f32 = 300.0;
@@ -22,6 +23,8 @@ const ROW: f32 = 40.0;
 const SONG_ROW: f32 = 44.0;
 /// The line over each group of a search's results.
 const HEAD_ROW: f32 = 30.0;
+/// A row of Settings: as tall as lets them all fit above its foot.
+const SET_ROW: f32 = 31.0;
 /// The fewest characters searched for without Enter.
 pub const SEARCH_MIN: usize = 2;
 /// How many songs from the user's own playlists show above Spotify's, until all are asked for.
@@ -55,6 +58,7 @@ const TEXT_X: f32 = EDGE + SLOT + 10.0;
 const ICON: f32 = 16.0;
 /// The button that asks to list Liked Songs.
 const ALLOW: &str = "Allow in browser";
+const SHORTCUTS: &str = "Shortcuts";
 const WAITING: &str = "Waiting for your browser";
 /// The search box: its height, and where its text ends (the clear button follows).
 const BOX_H: f32 = 30.0;
@@ -124,6 +128,12 @@ pub enum Act {
     Startup,
     /// Settings: media keys.
     MediaKeys,
+    /// Settings: opens the user's own keyboard shortcuts.
+    Shortcuts,
+    /// Waits for the keys of a shortcut (an index into `shortcuts::NAMES`).
+    Shortcut(usize),
+    /// Leaves the shortcut being recorded without keys.
+    ClearShortcut(usize),
     SignOut,
     /// Liked Songs: asks in the browser to let Aux list them.
     AllowLiked,
@@ -152,6 +162,8 @@ impl Act {
             Act::Own(i) => 300_000 + i as i32,
             Act::Theme(i) => 200 + i as i32,
             Act::Accent(i) => 300 + i as i32,
+            Act::Shortcut(i) => 400 + i as i32,
+            Act::ClearShortcut(i) => 410 + i as i32,
             Act::SignIn => 1,
             Act::Retry => 2,
             Act::Cancel => 3,
@@ -182,6 +194,7 @@ impl Act {
             Act::SearchBox => 28,
             Act::ClearSearch => 29,
             Act::AllOwn => 30,
+            Act::Shortcuts => 31,
             // Not one of the controls: the flyout itself.
             Act::ScrollBar => 0,
         }
@@ -485,6 +498,8 @@ pub enum View {
     Playlist(usize),
     Search,
     Settings,
+    /// The user's own keyboard shortcuts, opened from Settings.
+    Shortcuts,
 }
 
 /// The choices in Settings, as last read or set.
@@ -530,6 +545,7 @@ pub struct Ui {
     pub grab: Option<f32>,
     pub view: View,
     pub flags: Flags,
+    pub shortcuts: Shortcuts,
     pub scroll: f32,
     /// The list's scroll position, kept while a playlist or Settings is open.
     pub main_scroll: f32,
@@ -597,6 +613,7 @@ impl Ui {
             grab: None,
             view: View::Main,
             flags,
+            shortcuts: Shortcuts::default(),
             scroll: 0.0,
             main_scroll: 0.0,
             goal: None,
@@ -707,7 +724,7 @@ impl Ui {
                 let found = s.found.iter().enumerate().filter(|(_, f)| playable(&f.track));
                 (0..s.own_rows()).map(Act::Own).chain(found.map(|(j, _)| Act::Track(j))).collect()
             }
-            View::Settings => Vec::new(),
+            View::Settings | View::Shortcuts => Vec::new(),
         }
     }
 
@@ -810,7 +827,7 @@ impl Ui {
             && match self.view {
                 View::Main | View::Search => true,
                 View::Playlist(_) => !self.open_songs().is_empty(),
-                View::Settings => false,
+                View::Settings | View::Shortcuts => false,
             }
     }
 
@@ -1038,6 +1055,12 @@ impl Ui {
             Act::BandText => (s("Song title"), Toggle(self.flags.band_text), None),
             Act::Startup => (s("Startup"), Toggle(self.flags.startup), None),
             Act::MediaKeys => (s("Media keys"), Toggle(self.flags.keys), None),
+            Act::Shortcuts => (s(SHORTCUTS), Button, None),
+            Act::Shortcut(i) => {
+                let unavailable = if self.shortcuts.refused(i) { ", unavailable" } else { "" };
+                (s(shortcuts::NAMES[i]), Button, Some(self.shortcuts.shown(i) + unavailable))
+            }
+            Act::ClearShortcut(i) => (format!("Clear {}", shortcuts::NAMES[i].to_lowercase()), Button, None),
             Act::SignOut => (s("Sign out"), Button, None),
             Act::CheckUpdates => {
                 let v = env!("CARGO_PKG_VERSION");
@@ -1058,6 +1081,7 @@ impl Ui {
     pub fn accessible_name(&self) -> &'static str {
         match self.view {
             View::Settings => "Aux settings",
+            View::Shortcuts => "Aux keyboard shortcuts",
             View::Playlist(_) => "Aux playlist",
             View::Search => "Aux search",
             View::Main => "Aux",
@@ -1068,6 +1092,9 @@ impl Ui {
     pub fn accessible_status(&self) -> Option<String> {
         if let Some(t) = &self.toast {
             return Some(t.clone());
+        }
+        if self.view == View::Shortcuts {
+            return Some(self.shortcuts.note().0);
         }
         match self.status {
             // The list's own note when the playlists couldn't load: it is all that is shown.
@@ -1221,7 +1248,7 @@ impl Ui {
             View::Search if self.search.looked.is_empty() => 0.0,
             // With nothing of Spotify's yet, room for the note.
             View::Search => self.search.parts().2 + (self.search.found.len() as f32 * SONG_ROW).max(56.0) + INSET,
-            View::Settings => 0.0,
+            View::Settings | View::Shortcuts => 0.0,
         }
     }
 
@@ -1395,6 +1422,11 @@ impl Ui {
                 self.header_back(p, t, "Settings");
                 self.header_line(p, t);
                 self.settings(p, t, top, bottom);
+            }
+            View::Shortcuts => {
+                self.header_back(p, t, SHORTCUTS);
+                self.header_line(p, t);
+                self.shortcut_rows(p, t, top);
             }
             _ if !lib => {
                 // The screen itself says what is happening, so the header has no status.
@@ -2148,13 +2180,12 @@ impl Ui {
     /// options and the account. They are centred above the version and Quit, which are pinned to
     /// the foot of the flyout (as tall as on the playlists screen).
     fn settings(&mut self, p: &Paint, t: &Theme, top: f32, bottom: f32) {
-        const ROW_H: f32 = 34.0;
         let account = self.account();
         let rule_h = INSET + 1.0 + INSET;
-        let rows = ROW_H * if account { 8.0 } else { 7.0 } + rule_h;
+        let rows = SET_ROW * if account { 9.0 } else { 8.0 } + rule_h;
         let room = bottom - HEADER - 1.0 - top;
         let mut y = top + ((room - rows) / 2.0).max(INSET).round();
-        let label = |s: &str, y: f32, w: f32| p.text(s, Font::Body, rect(EDGE, y, w, ROW_H), t.text, Align::Left, true);
+        let label = |s: &str, y: f32, w: f32| p.text(s, Font::Body, rect(EDGE, y, w, SET_ROW), t.text, Align::Left, true);
 
         // Theme: the three words, the chosen one on a soft pill; no boxed track.
         label("Theme", y, 100.0);
@@ -2164,7 +2195,7 @@ impl Ui {
         const GAP: f32 = 4.0;
         let mut x = ROW_END + 8.0 - widths.iter().sum::<f32>() - GAP * 2.0;
         for (i, (name, w)) in names.iter().zip(&widths).enumerate() {
-            let r = rect(x, y + (ROW_H - 28.0) / 2.0, *w, 28.0);
+            let r = rect(x, y + (SET_ROW - 28.0) / 2.0, *w, 28.0);
             let act = Act::Theme(i as u8);
             let on = self.flags.theme == i as u8;
             if on {
@@ -2177,13 +2208,13 @@ impl Ui {
             self.add(r, act);
             x += w + GAP;
         }
-        y += ROW_H;
+        y += SET_ROW;
 
         // Accent: squares like the tick boxes under them, the chosen one ticked.
         label("Accent", y, 120.0);
         let n = gfx::ACCENTS.len();
         let step = 28.0;
-        let cy = y + ROW_H / 2.0;
+        let cy = y + SET_ROW / 2.0;
         for (i, (c, _)) in gfx::ACCENTS.iter().enumerate() {
             let cx = ROW_END - 8.0 - (n - 1 - i) as f32 * step;
             let act = Act::Accent(i);
@@ -2195,18 +2226,18 @@ impl Ui {
             }
             self.add(r, act);
         }
-        y += ROW_H;
+        y += SET_ROW;
 
         let tick_row = |ui: &mut Ui, y: f32, text: &str, act: Act, on: bool| {
-            let row = rect(INSET, y, WIDTH - INSET * 2.0, ROW_H);
+            let row = rect(INSET, y, WIDTH - INSET * 2.0, SET_ROW);
             ui.wash(p, t, row, act);
             label(text, y, 200.0);
-            tick_box(p, t, ROW_END, y + ROW_H / 2.0, on, ui.hot(act));
+            tick_box(p, t, ROW_END, y + SET_ROW / 2.0, on, ui.hot(act));
             ui.add(row, act);
         };
         for (text, act, on) in [("Cover colour", Act::CoverColour, self.flags.cover_colour), ("Glass", Act::Glass, self.flags.glass)] {
             tick_row(self, y, text, act, on);
-            y += ROW_H;
+            y += SET_ROW;
         }
 
         y += INSET;
@@ -2221,8 +2252,17 @@ impl Ui {
         ];
         for (text, act, on) in ticks {
             tick_row(self, y, text, act, on);
-            y += ROW_H;
+            y += SET_ROW;
         }
+
+        // The keyboard shortcuts have a screen of their own, which the arrow says.
+        let row = rect(INSET, y, WIDTH - INSET * 2.0, SET_ROW);
+        self.wash(p, t, row, Act::Shortcuts);
+        label(SHORTCUTS, y, 200.0);
+        let ink = if self.hot(Act::Shortcuts) { t.text } else { t.muted };
+        p.icon(Icon::Forward, ROW_END - ICON / 2.0, y + SET_ROW / 2.0, ICON, ink);
+        self.add(row, Act::Shortcuts);
+        y += SET_ROW;
 
         // The account: who is signed in, and Sign out as a quiet text button like Quit (not the
         // whole row, so a stray click on the name doesn't sign out).
@@ -2235,7 +2275,7 @@ impl Ui {
             }
             let who = if plan.is_empty() { "Spotify".to_string() } else { format!("Spotify {plan}") };
             let sw = 8.0 + p.g.measure("Sign out", Font::Label, 100.0).0.ceil() + 8.0;
-            let b = rect(ROW_END + 8.0 - sw, y + (ROW_H - 28.0) / 2.0, sw, 28.0);
+            let b = rect(ROW_END + 8.0 - sw, y + (SET_ROW - 28.0) / 2.0, sw, 28.0);
             label(&who, y, b.left - 12.0 - EDGE);
             self.wash(p, t, b, Act::SignOut);
             let ink = if self.hot(Act::SignOut) { t.text } else { t.muted };
@@ -2271,6 +2311,81 @@ impl Ui {
         p.icon(Icon::Power, quit.left + 8.0 + ICON / 2.0, fy + HEADER / 2.0, ICON, ink);
         p.text("Quit", Font::Label, rect(quit.left + 30.0, quit.top, qw - 30.0 - 8.0 + 2.0, 28.0), ink, Align::Left, true);
         self.add(quit, Act::Quit);
+    }
+
+    /// The user's own keyboard shortcuts: what each does and its keys, then a line on how to change
+    /// them, or on what is wrong.
+    fn shortcut_rows(&mut self, p: &Paint, t: &Theme, top: f32) {
+        let mut y = top + INSET;
+        for (i, name) in shortcuts::NAMES.iter().enumerate() {
+            let act = Act::Shortcut(i);
+            let row = rect(INSET, y, WIDTH - INSET * 2.0, ROW);
+            let cy = y + ROW / 2.0;
+            let waiting = self.shortcuts.waiting(i);
+            if waiting && !self.hot(act) {
+                wash(p, t, row, false);
+            }
+            self.wash(p, t, row, act);
+            let w = p.g.measure(name, Font::Body, 200.0).0.ceil();
+            p.text(name, Font::Body, rect(EDGE, y, w + 2.0, ROW), t.text, Align::Left, true);
+            self.add(row, act);
+
+            let caps = self.shortcuts.caps(i);
+            let mut right = ROW_END;
+            // The word, not a cross, which could be taken for cancelling. The keys held need its place.
+            if waiting && caps.is_empty() && self.shortcuts.is_set(i) {
+                let clear = Act::ClearShortcut(i);
+                let cw = 8.0 + p.g.measure("Clear", Font::Label, 100.0).0.ceil() + 8.0;
+                let b = rect(ROW_END + 8.0 - cw, cy - CTRL / 2.0, cw, CTRL);
+                self.button(p, t, b, clear, true);
+                p.text("Clear", Font::Label, b, if self.hot(clear) { t.text } else { t.muted }, Align::Center, true);
+                right = b.left - 4.0;
+            }
+            let left = EDGE + w + 8.0;
+            let word = |s: &str, right: f32, ink: Rgb| p.text(s, Font::Label, rect(left, y, right - left, ROW), ink, Align::Right, true);
+            if waiting && caps.is_empty() {
+                word("Press keys", right, t.accent_text);
+            } else if waiting {
+                // More to come after those held.
+                word("\u{2026}", right, t.accent_text);
+                key_caps(p, t, &caps, left, right - 16.0, cy, false);
+            } else if caps.is_empty() {
+                word("Add", right, if self.hot(act) { t.text } else { t.muted });
+            } else {
+                key_caps(p, t, &caps, left, right, cy, self.shortcuts.refused(i));
+            }
+            y += ROW;
+        }
+        let (note, bad) = self.shortcuts.note();
+        p.text(&note, Font::Small, rect(EDGE, y + 10.0, WIDTH - EDGE * 2.0, 64.0), if bad { t.bad } else { t.muted }, Align::Left, false);
+    }
+}
+
+/// The keys of a shortcut as caps ending at `right`, in red when Windows won't give them to Aux. If
+/// they don't fit after `left`, one cap has them all, cut short.
+fn key_caps(p: &Paint, t: &Theme, keys: &[String], left: f32, right: f32, cy: f32, bad: bool) {
+    const H: f32 = 20.0;
+    const PAD: f32 = 5.0;
+    const GAP: f32 = 3.0;
+    // Fainter behind red, which has to stay readable on it in the light theme.
+    let (ink, a) = if bad { (t.bad, 0.04) } else { (t.text, 0.08) };
+    let cap = |s: &str, x: f32, w: f32| {
+        let r = rect(x, cy - H / 2.0, w, H);
+        p.fill(r, R_SMALL, ink, if t.dark { 0.12 } else { a });
+        p.text(s, Font::Small, r, ink, Align::Center, true);
+    };
+    // A letter's cap is as wide as it is high.
+    let widths: Vec<f32> = keys.iter().map(|k| (p.g.measure(k, Font::Small, 200.0).0.ceil() + PAD * 2.0).max(H)).collect();
+    let all = widths.iter().sum::<f32>() + GAP * (keys.len() - 1) as f32;
+    if all > right - left {
+        let name = keys.join("+");
+        let w = (p.g.measure(&name, Font::Small, 400.0).0.ceil() + PAD * 2.0).min(right - left);
+        return cap(&name, right - w, w);
+    }
+    let mut x = right - all;
+    for (k, w) in keys.iter().zip(widths) {
+        cap(k, x, w);
+        x += w + GAP;
     }
 }
 

@@ -28,7 +28,7 @@ export const CLIENT_ID = '0123456789abcdef0123456789abcdef';
 /// the player's Play and a playlist's Play, the volume button and its slider.
 export const ID = { toggle: 4, prev: 5, next: 6, shuffle: 7, repeat: 8, seek: 9, volume: 10, mute: 11, volumeMenu: 12,
   back: 13, playAll: 14, shuffleAll: 15, settings: 16, coverColour: 25, glass: 26, bandText: 17, startup: 18, mediaKeys: 19, signOut: 20,
-  checkUpdates: 21, addSong: 23, search: 27, searchBox: 28, clearSearch: 29, allOwn: 30 };
+  checkUpdates: 21, addSong: 23, search: 27, searchBox: 28, clearSearch: 29, allOwn: 30, shortcuts: 31 };
 
 // MSAA roles and states the tests read.
 export const ROLE = { button: 43, check: 44, radio: 45, slider: 51, text: 42 };
@@ -196,6 +196,9 @@ export class App {
   key(vk) { return this.driver.cmd('key ' + vk); }
   /// The app's side of a media key (VK.playPause, say): what the keyboard hook posts to it.
   mediaKey(vk) { return this.driver.cmd('mediakey ' + vk); }
+  /// Presses a key in the flyout with MOD's modifiers held; `how` is 'sys' (the message Alt and F10
+  /// make), 'repeat' (still held down) or 'hold' (not let go after).
+  combo(mods, vk, how = '') { return this.driver.cmd(`combo ${mods} ${vk} ${how}`); }
   /// Types `text` as the keyboard would, one UTF-16 unit at a time. (CTRL has what Ctrl with a key types.)
   type(text) { return this.driver.cmd('type ' + Array.from({ length: text.length }, (_, i) => text.charCodeAt(i).toString(16)).join(' ')); }
   /// Presses the mouse on the flyout at the first point, moves it over the others and lets go ([x, y] in layout units).
@@ -246,5 +249,6 @@ export class App {
   clickBand(at) { return this.driver.cmd(`click ${this.pid} ${at}`); }
 }
 
+export const MOD = { alt: 1, ctrl: 2, shift: 4, win: 8 };
 export const CTRL = { a: '\x01', backspace: '\x7f' };
 export const VK = { tab: 9, enter: 13, escape: 27, end: 35, home: 36, left: 37, up: 38, right: 39, down: 40, delete: 46, playPause: 0xB3 };

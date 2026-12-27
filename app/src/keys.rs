@@ -30,7 +30,7 @@ pub fn set_live(on: bool) {
     LIVE.store(on, Ordering::Relaxed);
 }
 
-fn is_media(vk: u32) -> bool {
+pub fn is_media(vk: u32) -> bool {
     vk == VK_MEDIA_PLAY_PAUSE.0 as u32 || vk == VK_MEDIA_NEXT_TRACK.0 as u32 || vk == VK_MEDIA_PREV_TRACK.0 as u32 || vk == VK_MEDIA_STOP.0 as u32
 }
 

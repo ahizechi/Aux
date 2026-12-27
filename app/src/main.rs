@@ -19,6 +19,7 @@ mod look;
 mod panel;
 #[cfg(debug_assertions)]
 mod preview;
+mod shortcuts;
 mod store;
 mod update;
 mod updating;
@@ -435,6 +436,7 @@ fn place_panel(app: &mut App) {
 }
 
 fn show_panel(app: &mut App) {
+    stop_recording(app);
     end_search(app); // it can be asked to show while it is open on the search
     app.ui.view = View::Main;
     app.ui.vol_open = false;
@@ -476,6 +478,7 @@ fn hide_panel(app: &mut App) {
     app.ui.drop_bitmaps();
     hide_shadow(app);
     app.ui.view = View::Main;
+    stop_recording(app);
     end_search(app);
     app.ui.hover = None;
     app.ui.drag = None;
@@ -491,7 +494,7 @@ fn hide_panel(app: &mut App) {
         let _ = ShowWindow(app.panel, SW_HIDE);
     }
     app.hidden_at = Instant::now();
-    store::set_u32("Volume", (app.ui.volume * 100.0).round() as u32);
+    save_volume(app);
 }
 
 /// Sets the opening fade going, if there is one.
@@ -1772,9 +1775,66 @@ fn stop_engine(app: &mut App) {
     app.playlists_at = None;
 }
 
-/// The app takes the media keys while signed in, unless they are switched off in Settings.
-fn sync_keys(app: &App) {
-    keys::set_live(app.ui.signed_in() && app.ui.flags.keys);
+/// The app takes the media keys while signed in, unless they are switched off in Settings, and the
+/// user's own shortcuts.
+fn sync_keys(app: &mut App) {
+    let on = app.ui.signed_in();
+    keys::set_live(on && app.ui.flags.keys);
+    app.ui.shortcuts.sync(app.main, on);
+}
+
+/// Leaves a shortcut that was waiting for its keys as it was.
+fn stop_recording(app: &mut App) {
+    if app.ui.shortcuts.recording() {
+        app.ui.shortcuts.stop();
+        sync_keys(app);
+        invalidate(app.panel);
+    }
+}
+
+/// A key pressed while the flyout has the focus: true when a shortcut being recorded took it.
+fn record_key(app: &mut App, key: VIRTUAL_KEY, repeat: bool) -> bool {
+    let recording = app.ui.shortcuts.recording();
+    let taken = app.ui.shortcuts.key(app.main, key, repeat);
+    if recording {
+        sync_keys(app);
+        invalidate(app.panel);
+    }
+    taken
+}
+
+/// A key let go in the flyout: true on the shortcuts screen, which shows the modifiers held.
+fn key_let_go(app: &mut App) -> bool {
+    if app.ui.shortcuts.released() {
+        invalidate(app.panel);
+    }
+    app.ui.view == View::Shortcuts
+}
+
+/// One of the user's own shortcuts was pressed, in any program.
+fn shortcut(app: &mut App, i: usize) {
+    match i {
+        shortcuts::PLAY => media_key(app, VK_MEDIA_PLAY_PAUSE),
+        shortcuts::NEXT => media_key(app, VK_MEDIA_NEXT_TRACK),
+        shortcuts::PREVIOUS => media_key(app, VK_MEDIA_PREV_TRACK),
+        _ => {
+            nudge_volume(app, if i == shortcuts::VOLUME_UP { 1.0 } else { -1.0 });
+            // Closing the flyout saves the volume, but here it may not be open.
+            save_volume(app);
+        }
+    }
+}
+
+fn media_key(app: &mut App, key: VIRTUAL_KEY) {
+    match key {
+        // With nothing playing it plays the last playlist again, like the widget.
+        VK_MEDIA_PLAY_PAUSE if !app.ui.now.active && app.last.is_some() && app.ui.status == Status::Ready => resume_last(app),
+        VK_MEDIA_PLAY_PAUSE => act(app, Act::Toggle),
+        VK_MEDIA_NEXT_TRACK => act(app, Act::Next),
+        VK_MEDIA_PREV_TRACK => act(app, Act::Prev),
+        VK_MEDIA_STOP if app.ui.now.active && !app.ui.now.paused => act(app, Act::Toggle),
+        _ => {}
+    }
 }
 
 // ---- Actions ----------------------------------------------------------------------------------
@@ -1900,6 +1960,10 @@ fn act(app: &mut App, a: Act) {
             typed(app);
             caret_moved(app);
         }
+        Act::Back if app.ui.view == View::Shortcuts => {
+            stop_recording(app);
+            app.ui.view = View::Settings;
+        }
         // From the search in a playlist to all of its songs.
         Act::Back if app.ui.sifting => {
             end_search(app);
@@ -1965,6 +2029,19 @@ fn act(app: &mut App, a: Act) {
             store::set_u32("MediaKeys", app.ui.flags.keys as u32);
             sync_keys(app);
         }
+        Act::Shortcuts => {
+            app.ui.view = View::Shortcuts;
+            sync_keys(app); // tries again those another program had
+        }
+        Act::Shortcut(i) => {
+            app.ui.shortcuts.record(i);
+            sync_keys(app);
+        }
+        Act::ClearShortcut(i) => {
+            app.ui.shortcuts.clear(i);
+            app.ui.focus = Some(Act::Shortcut(i));
+            sync_keys(app);
+        }
         Act::SignOut => {
             app.ui.view = View::Main;
             // Forgotten here as well as in the page, which may be restarting and would otherwise
@@ -2018,6 +2095,15 @@ fn act(app: &mut App, a: Act) {
     now_changed(app);
 }
 
+/// The volume a step up or down (or several): 5%.
+fn nudge_volume(app: &mut App, steps: f32) {
+    set_volume(app, app.ui.volume + steps * 0.05);
+}
+
+fn save_volume(app: &App) {
+    store::set_u32("Volume", (app.ui.volume * 100.0).round() as u32);
+}
+
 fn set_volume(app: &mut App, v: f32) {
     let v = v.clamp(0.0, 1.0);
     app.ui.volume = v;
@@ -2056,7 +2142,7 @@ fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) {
             Some(f) if a.ui.keyboard => {
                 act(a, f);
                 // The view changed under the focus: the new one starts at its first control.
-                if matches!(f, Act::Playlist(_) | Act::Back | Act::Settings) {
+                if matches!(f, Act::Playlist(_) | Act::Back | Act::Settings | Act::Shortcuts) {
                     a.ui.focus = None;
                 } else if f == Act::VolumeMenu && a.ui.vol_open {
                     a.ui.focus = None;
@@ -2087,10 +2173,7 @@ fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) {
                     a.ui.now.pos_ms = ms;
                     a.ui.now.at = Instant::now();
                 }
-                Some(Act::Volume) => {
-                    let v = (a.ui.volume + sign as f32 * 0.05).clamp(0.0, 1.0);
-                    set_volume(a, v);
-                }
+                Some(Act::Volume) => nudge_volume(a, sign as f32),
                 Some(_) => {}
                 None => act(a, if key == VK_RIGHT { Act::Next } else { Act::Prev }),
             }
@@ -2251,14 +2334,14 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 LRESULT(0)
             }
             WM_MEDIAKEY => {
-                with(|a| match VIRTUAL_KEY(wparam.0 as u16) {
-                    // With nothing playing it plays the last playlist again, like the widget.
-                    VK_MEDIA_PLAY_PAUSE if !a.ui.now.active && a.last.is_some() && a.ui.status == Status::Ready => resume_last(a),
-                    VK_MEDIA_PLAY_PAUSE => act(a, Act::Toggle),
-                    VK_MEDIA_NEXT_TRACK => act(a, Act::Next),
-                    VK_MEDIA_PREV_TRACK => act(a, Act::Prev),
-                    VK_MEDIA_STOP if a.ui.now.active && !a.ui.now.paused => act(a, Act::Toggle),
-                    _ => {}
+                with(|a| media_key(a, VIRTUAL_KEY(wparam.0 as u16)));
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                with(|a| {
+                    if let Some(i) = a.ui.shortcuts.pressed(wparam.0, lparam.0 as u32) {
+                        shortcut(a, i);
+                    }
                 });
                 LRESULT(0)
             }
@@ -2311,7 +2394,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             WM_DESTROY => {
                 with(|a| {
-                    store::set_u32("Volume", (a.ui.volume * 100.0).round() as u32);
+                    save_volume(a);
+                    a.ui.shortcuts.sync(hwnd, false);
                     if a.tray {
                         let _ = Shell_NotifyIconW(NIM_DELETE, &nid(a));
                     }
@@ -2467,11 +2551,16 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             WM_LBUTTONDOWN => {
                 let (x, y) = dip_point(hwnd, lparam);
                 with(|a| {
+                    // A press on a shortcut starts again as it is let go; one on its clear button is for it.
+                    let clearing = matches!(a.ui.hit(x, y), Some(Act::ClearShortcut(_)));
+                    if !clearing {
+                        stop_recording(a);
+                    }
                     // The pointer is in use: the focus ring hides (the focus moves to what was
                     // clicked, so Tab goes on from there).
                     a.ui.keyboard = false;
                     a.ui.touched = (x, y);
-                    if let Some(h) = a.ui.hit(x, y).filter(|h| *h != Act::ScrollBar) {
+                    if let Some(h) = a.ui.hit(x, y).filter(|h| *h != Act::ScrollBar && !clearing) {
                         a.ui.focus = Some(h);
                     }
                     // A click away from the volume pop-up only closes it.
@@ -2553,15 +2642,22 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 let s = panel_scale(hwnd);
                 with(|a| {
                     if a.ui.in_dock(pt.x as f32 / s, pt.y as f32 / s) {
-                        // Over the player: the wheel sets the volume, 5% a notch.
-                        let v = (a.ui.volume + delta * 0.05).clamp(0.0, 1.0);
-                        set_volume(a, v);
+                        // Over the player: the wheel sets the volume, a step a notch.
+                        nudge_volume(a, delta);
                     } else {
                         let step = wheel_step(a);
                         glide(a, -delta * step);
                     }
                 });
                 LRESULT(0)
+            }
+            // With Alt, and for F10, the message is the SYS one.
+            WM_KEYDOWN | WM_SYSKEYDOWN if with(|a| record_key(a, VIRTUAL_KEY(wparam.0 as u16), lparam.0 >> 30 & 1 != 0)) == Some(true) => LRESULT(0),
+            // What follows those: Windows would beep, or look for a menu.
+            WM_SYSCHAR | WM_SYSKEYUP | WM_KEYUP if with(key_let_go) == Some(true) => LRESULT(0),
+            WM_KILLFOCUS => {
+                with(stop_recording);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_KEYDOWN => {
                 let key = VIRTUAL_KEY(wparam.0 as u16);
@@ -2882,6 +2978,7 @@ fn main() {
             access: access::Announcements::default(),
             update: updating::State::default(),
         };
+        app.ui.shortcuts = shortcuts::Shortcuts::load();
         if updating::offered() {
             app.ui.updates = panel::Updates::Idle;
             updating::schedule(main);

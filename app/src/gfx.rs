@@ -155,6 +155,8 @@ pub enum Icon {
     Note,
     Sliders,
     Back,
+    /// Opens a screen of its own.
+    Forward,
     Power,
     Plus,
     /// Repeat, with a 1: repeat the song.
@@ -520,6 +522,7 @@ impl<'a> Paint<'a> {
                 crisp(&arc(6.5, 11.5, 2.0, 0.0, 360.0));
             }
             Icon::Back => crisp(&[(9.5, 4.5), (5.5, 8.5), (9.5, 12.5)]),
+            Icon::Forward => crisp(&[(6.5, 4.5), (10.5, 8.5), (6.5, 12.5)]),
             Icon::Plus => {
                 crisp(&[(8.5, 3.5), (8.5, 13.5)]);
                 crisp(&[(3.5, 8.5), (13.5, 8.5)]);

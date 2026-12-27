@@ -15,6 +15,7 @@
 #   launch EXE<TAB>ARGS<TAB>K=V... | kill PID | mains | attach PID | show [again] | hide | tree | press ID
 #   focus ID | key VK | wheel NOTCHES | pixels X,Y... | quit | credread|credwrite|creddelete TARGET [VALUE]
 #   taskbar | notaskbar | taskbar-restart | band PID | bandtree PID | bandpress PID ID | cover | detach PID | drag PID DX
+#   combo MODS VK [sys] [repeat] [hold] | hotkey ID MODS VK | hotkey-free|hotkey-hold|hotkey-drop MODS VK | killfocus
 #   click PID AT | rclick PID | menu-pick | fileversion PATH | screen
 $ErrorActionPreference = 'Stop'
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
@@ -75,6 +76,11 @@ public static class AuxDriver {
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
 
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool UnregisterHotKey(IntPtr h, int id);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] keys);
+
     struct RECT { public int L, T, R, B; }
     [StructLayout(LayoutKind.Sequential)]
     struct GUITHREADINFO { public int size, flags; public IntPtr active, focus, capture, menuOwner, moveSize, caret; public RECT caretRect; }
@@ -113,7 +119,7 @@ public static class AuxDriver {
     [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
 
     const uint WM_APP = 0x8000, WM_SHOW = WM_APP + 4, WM_MEDIAKEY = WM_APP + 5, WM_QUIT_APP = WM_APP + 7, WM_ACCESS_FOCUS = WM_APP + 10, WM_COLOUR = WM_APP + 11, WM_RUN = WM_APP + 99;
-    const uint WM_CLOSE = 0x0010, WM_KEYDOWN = 0x0100, WM_CHAR = 0x0102, WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
+    const uint WM_CLOSE = 0x0010, WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_CHAR = 0x0102, WM_SYSKEYDOWN = 0x0104, WM_SYSKEYUP = 0x0105, WM_KILLFOCUS = 0x0008, WM_HOTKEY = 0x0312, WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
     const uint WM_RBUTTONUP = 0x0205, WM_MOUSEWHEEL = 0x020A, MN_GETHMENU = 0x01E1, OBJID_CLIENT = 0xFFFFFFFC;
     const uint WS_POPUP = 0x80000000, WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_CLIPSIBLINGS = 0x04000000;
     const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10;
@@ -646,6 +652,36 @@ public static class AuxDriver {
         return "{\"items\":null}";
     }
 
+    // ---- Hot keys -----------------------------------------------------------------------------
+
+    /// Presses a key in the flyout with modifiers held (MOD_ bits: Alt 1, Ctrl 2, Shift 4, Win 8). Aux
+    /// asks Windows which are down, so its thread and this one share a keyboard state for the moment;
+    /// the real keyboard isn't touched. All are let go after, unless it is to `hold`.
+    static string Combo(uint mods, int vk, bool sys, bool repeat, bool hold) {
+        uint pid, thread = GetWindowThreadProcessId(panel, out pid), me = GetCurrentThreadId();
+        if (!AttachThreadInput(me, thread, true)) throw new Exception("couldn't share Aux's keyboard state (" + Marshal.GetLastWin32Error() + ")");
+        try {
+            var keys = new byte[256];
+            if ((mods & 1) != 0) keys[0x12] = keys[0xA4] = 0x80;
+            if ((mods & 2) != 0) keys[0x11] = keys[0xA2] = 0x80;
+            if ((mods & 4) != 0) keys[0x10] = keys[0xA0] = 0x80;
+            if ((mods & 8) != 0) keys[0x5B] = 0x80;
+            SetKeyboardState(keys);
+            SendMessageW(panel, sys ? WM_SYSKEYDOWN : WM_KEYDOWN, (IntPtr)vk, (IntPtr)(repeat ? 1 << 30 : 0));
+            if (hold) return "{\"ok\":true}";
+            SetKeyboardState(new byte[256]);
+            SendMessageW(panel, sys ? WM_SYSKEYUP : WM_KEYUP, (IntPtr)vk, IntPtr.Zero);
+        } finally { SetKeyboardState(new byte[256]); AttachThreadInput(me, thread, false); }
+        return "{\"ok\":true}";
+    }
+
+    /// Takes a hot key as another program would, on this thread, until `hotkey-drop` or the driver ends.
+    /// Hot keys may reach past the test desktop, so only ones nobody presses: Ctrl+Alt+Shift+F13 to F24.
+    static bool Hold(uint mods, uint vk) {
+        if (mods != 7 || vk < 0x7C || vk > 0x87) throw new Exception("only Ctrl+Alt+Shift+F13 to F24 may be registered");
+        return RegisterHotKey(IntPtr.Zero, (int)vk, mods, vk);
+    }
+
     // ---- Commands -----------------------------------------------------------------------------
 
     public static string Run(string line) {
@@ -678,6 +714,14 @@ public static class AuxDriver {
             case "press": Root().accDoDefaultAction(int.Parse(arg)); return "{\"ok\":true}";
             case "focus": SendMessageW(panel, WM_ACCESS_FOCUS, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
             case "key": SendMessageW(panel, WM_KEYDOWN, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
+            case "combo": return Combo(uint.Parse(args[0]), int.Parse(args[1]), Array.IndexOf(args, "sys") > 0, Array.IndexOf(args, "repeat") > 0, Array.IndexOf(args, "hold") > 0);
+            // What Windows sends Aux when one of its hot keys is pressed, in any program.
+            case "hotkey": SendMessageW(main, WM_HOTKEY, (IntPtr)int.Parse(args[0]), (IntPtr)(int.Parse(args[2]) << 16 | int.Parse(args[1]))); return "{\"ok\":true}";
+            // Whether no program has it: Aux's own hot keys are found this way too.
+            case "hotkey-free": { bool free = Hold(uint.Parse(args[0]), uint.Parse(args[1])); if (free) UnregisterHotKey(IntPtr.Zero, int.Parse(args[1])); return "{\"free\":" + B(free) + "}"; }
+            case "hotkey-hold": if (!Hold(uint.Parse(args[0]), uint.Parse(args[1]))) throw new Exception("another program has it"); return "{\"ok\":true}";
+            case "hotkey-drop": UnregisterHotKey(IntPtr.Zero, int.Parse(args[1])); return "{\"ok\":true}";
+            case "killfocus": SendMessageW(panel, WM_KILLFOCUS, IntPtr.Zero, IntPtr.Zero); return "{\"ok\":true}";
             case "type":
                 foreach (string unit in args) SendMessageW(panel, WM_CHAR, (IntPtr)Convert.ToInt32(unit, 16), IntPtr.Zero);
                 return "{\"ok\":true}";
