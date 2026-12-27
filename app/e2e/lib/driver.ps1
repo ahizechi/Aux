@@ -12,9 +12,9 @@
 #
 # One command per line on stdin; one JSON line back on stdout. Lines with "log" (a test copy's
 # stderr) or "exit" (a test copy ended) can come at any time.
-#   launch EXE<TAB>ARGS<TAB>K=V... | kill PID | mains | attach PID | show | hide | tree | press ID
-#   focus ID | key VK | wheel NOTCHES | quit | credread|credwrite|creddelete TARGET [VALUE]
-#   taskbar | notaskbar | taskbar-restart | band PID | cover | detach PID | drag PID DX
+#   launch EXE<TAB>ARGS<TAB>K=V... | kill PID | mains | attach PID | show [again] | hide | tree | press ID
+#   focus ID | key VK | wheel NOTCHES | pixels X,Y... | quit | credread|credwrite|creddelete TARGET [VALUE]
+#   taskbar | notaskbar | taskbar-restart | band PID | bandtree PID | bandpress PID ID | cover | detach PID | drag PID DX
 #   click PID AT | rclick PID | menu-pick | fileversion PATH | screen
 $ErrorActionPreference = 'Stop'
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
@@ -112,8 +112,8 @@ public static class AuxDriver {
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CredDeleteW(string target, uint type, uint flags);
     [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
 
-    const uint WM_APP = 0x8000, WM_SHOW = WM_APP + 4, WM_MEDIAKEY = WM_APP + 5, WM_QUIT_APP = WM_APP + 7, WM_ACCESS_FOCUS = WM_APP + 10, WM_RUN = WM_APP + 99;
-    const uint WM_CLOSE = 0x0010, WM_KEYDOWN = 0x0100, WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
+    const uint WM_APP = 0x8000, WM_SHOW = WM_APP + 4, WM_MEDIAKEY = WM_APP + 5, WM_QUIT_APP = WM_APP + 7, WM_ACCESS_FOCUS = WM_APP + 10, WM_COLOUR = WM_APP + 11, WM_RUN = WM_APP + 99;
+    const uint WM_CLOSE = 0x0010, WM_KEYDOWN = 0x0100, WM_CHAR = 0x0102, WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
     const uint WM_RBUTTONUP = 0x0205, WM_MOUSEWHEEL = 0x020A, MN_GETHMENU = 0x01E1, OBJID_CLIENT = 0xFFFFFFFC;
     const uint WS_POPUP = 0x80000000, WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_CLIPSIBLINGS = 0x04000000;
     const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10;
@@ -206,12 +206,32 @@ public static class AuxDriver {
         return r;
     }
 
-    static IAccessible Root() {
+    static IAccessible Root() { return Root(panel); }
+    static IAccessible Root(IntPtr window) {
         Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
         object o;
-        int hr = AccessibleObjectFromWindow(panel, OBJID_CLIENT, ref iid, out o);
+        int hr = AccessibleObjectFromWindow(window, OBJID_CLIENT, ref iid, out o);
         if (hr != 0) throw new Exception("no accessible object (0x" + hr.ToString("x") + ")");
         return (IAccessible)o;
+    }
+
+    /// A window's accessible object and its controls.
+    static string Tree(IAccessible root) {
+        int n = root.accChildCount;
+        object[] kids = new object[n];
+        int got = 0;
+        if (n > 0) AccessibleChildren(root, 0, n, kids, out got);
+        var b = new StringBuilder("{\"visible\":true,\"name\":" + Q(Try(() => root.get_accName(0))) + ",\"status\":" + Q(Try(() => root.get_accDescription(0))) + ",\"controls\":[");
+        for (int i = 0; i < got; i++) {
+            if (!(kids[i] is int)) continue;
+            int id = (int)kids[i];
+            if (i > 0) b.Append(',');
+            string state = Try(() => Convert.ToString(root.get_accState(id)));
+            string role = Try(() => Convert.ToString(root.get_accRole(id)));
+            b.Append("{\"id\":" + id + ",\"name\":" + Q(Try(() => root.get_accName(id))) + ",\"role\":" + (role ?? "0") +
+                ",\"state\":" + (state ?? "0") + ",\"value\":" + Q(Try(() => root.get_accValue(id))) + "}");
+        }
+        return b.Append("]}").ToString();
     }
 
     static bool WaitVisible(bool want, int ms) {
@@ -580,39 +600,66 @@ public static class AuxDriver {
                 return "{\"main\":" + B(main != IntPtr.Zero) + ",\"panel\":" + B(panel != IntPtr.Zero) + "}";
             }
             case "show":
-                if (!IsWindowVisible(panel)) PostMessageW(main, WM_SHOW, IntPtr.Zero, IntPtr.Zero);
+                // "show again" asks an open flyout too, as starting a second copy does.
+                if (args.Length > 0) SendMessageW(main, WM_SHOW, IntPtr.Zero, IntPtr.Zero);
+                else if (!IsWindowVisible(panel)) PostMessageW(main, WM_SHOW, IntPtr.Zero, IntPtr.Zero);
                 return "{\"visible\":" + B(WaitVisible(true, 3000)) + "}";
             case "hide":
                 PostMessageW(panel, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                 return "{\"visible\":" + B(!WaitVisible(false, 3000)) + "}";
             case "tree": {
                 if (!IsWindowVisible(panel)) return "{\"visible\":false}";
-                IAccessible root = Root();
-                int n = root.accChildCount;
-                object[] kids = new object[n];
-                int got = 0;
-                if (n > 0) AccessibleChildren(root, 0, n, kids, out got);
-                var b = new StringBuilder("{\"visible\":true,\"name\":" + Q(Try(() => root.get_accName(0))) + ",\"status\":" + Q(Try(() => root.get_accDescription(0))) + ",\"controls\":[");
-                for (int i = 0; i < got; i++) {
-                    if (!(kids[i] is int)) continue;
-                    int id = (int)kids[i];
-                    if (i > 0) b.Append(',');
-                    string state = Try(() => Convert.ToString(root.get_accState(id)));
-                    string role = Try(() => Convert.ToString(root.get_accRole(id)));
-                    b.Append("{\"id\":" + id + ",\"name\":" + Q(Try(() => root.get_accName(id))) + ",\"role\":" + (role ?? "0") +
-                        ",\"state\":" + (state ?? "0") + ",\"value\":" + Q(Try(() => root.get_accValue(id))) + "}");
-                }
-                return b.Append("]}").ToString();
+                return Tree(Root());
             }
             case "press": Root().accDoDefaultAction(int.Parse(arg)); return "{\"ok\":true}";
             case "focus": SendMessageW(panel, WM_ACCESS_FOCUS, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
             case "key": SendMessageW(panel, WM_KEYDOWN, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
+            case "type":
+                foreach (string unit in args) SendMessageW(panel, WM_CHAR, (IntPtr)Convert.ToInt32(unit, 16), IntPtr.Zero);
+                return "{\"ok\":true}";
+            case "mouse": {
+                double k = GetDpiForWindow(panel) / 96.0;
+                IntPtr[] at = Array.ConvertAll(args, point => { string[] xy = point.Split(','); return L((int)(int.Parse(xy[0]) * k), (int)(int.Parse(xy[1]) * k)); });
+                SendMessageW(panel, WM_MOUSEMOVE, IntPtr.Zero, at[0]);
+                SendMessageW(panel, WM_LBUTTONDOWN, (IntPtr)1, at[0]);
+                for (int i = 1; i < at.Length; i++) SendMessageW(panel, WM_MOUSEMOVE, (IntPtr)1, at[i]);
+                SendMessageW(panel, WM_LBUTTONUP, IntPtr.Zero, at[at.Length - 1]);
+                return "{\"ok\":true}";
+            }
             case "wheel": {
                 RECT r; GetWindowRect(panel, out r);
                 int x = (r.L + r.R) / 2, y = r.T + (r.B - r.T) / 3;
                 int delta = Math.Max(-273, Math.Min(273, int.Parse(arg))) * 120; // a 16-bit field
                 SendMessageW(panel, WM_MOUSEWHEEL, (IntPtr)((delta & 0xFFFF) << 16), L(x, y));
                 return "{\"ok\":true}";
+            }
+            // The colours of the flyout at points given in layout units ("x,y x,y"), as [r, g, b], all
+            // from one new frame. Aux tells them itself: nothing on this desktop has a picture to
+            // capture, and a window DC would read the user's own screen.
+            case "pixels": {
+                double k = GetDpiForWindow(panel) / 96.0;
+                bool fresh = true;
+                return "{\"pixels\":[" + string.Join(",", Array.ConvertAll(args, point => {
+                    string[] xy = point.Split(',');
+                    long c = (long)SendMessageW(panel, WM_COLOUR, (IntPtr)(fresh ? 1 : 0), L((int)(int.Parse(xy[0]) * k), (int)(int.Parse(xy[1]) * k)));
+                    if (c < 0) throw new Exception("the flyout has no colour at " + point);
+                    fresh = false;
+                    return "[" + (c >> 16 & 0xFF) + "," + (c >> 8 & 0xFF) + "," + (c & 0xFF) + "]";
+                })) + "]}";
+            }
+            // The glass flyout's shadow, a window of its own: whether it shows, how far past the flyout it
+            // reaches on each side, whether it is beneath the flyout, and whose window a click just
+            // outside the flyout and one in its middle would reach ("flyout", "shadow" or "other").
+            case "shadow": {
+                IntPtr s = FindWindowExW(IntPtr.Zero, IntPtr.Zero, null, "Aux shadow");
+                while (s != IntPtr.Zero && Pid(s) != Pid(panel)) s = FindWindowExW(IntPtr.Zero, s, null, "Aux shadow");
+                if (s == IntPtr.Zero || !IsWindowVisible(s)) return "{\"visible\":false}";
+                RECT f, r; GetWindowRect(panel, out f); GetWindowRect(s, out r);
+                bool beneath = false; // FindWindowExW goes from the top window down
+                for (IntPtr h = panel; h != IntPtr.Zero; h = FindWindowExW(IntPtr.Zero, h, null, null)) if (h == s) beneath = true;
+                Func<int, int, string> at = (x, y) => { IntPtr h = WindowFromPoint(new POINT { X = x, Y = y }); return h == panel ? "\"flyout\"" : h == s ? "\"shadow\"" : "\"other\""; };
+                return "{\"visible\":true,\"past\":[" + (f.L - r.L) + "," + (f.T - r.T) + "," + (r.R - f.R) + "," + (r.B - f.B) + "],\"beneath\":" + B(beneath) +
+                    ",\"outside\":" + at(f.L - 4, (f.T + f.B) / 2) + ",\"inside\":" + at((f.L + f.R) / 2, (f.T + f.B) / 2) + "}";
             }
             // What Aux's keyboard hook posts for a media key (the hook itself needs a real key press).
             case "mediakey": PostMessageW(main, WM_MEDIAKEY, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
@@ -652,6 +699,8 @@ public static class AuxDriver {
             case "cover": OnShell(() => SetWindowPos(layer, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)); return "{\"ok\":true}";
             case "detach": SetParent(MustBand(uint.Parse(arg)), IntPtr.Zero); return "{\"ok\":true}";
             case "band": return BandInfo(uint.Parse(arg));
+            case "bandtree": return Tree(Root(MustBand(uint.Parse(arg))));
+            case "bandpress": Root(MustBand(uint.Parse(args[0]))).accDoDefaultAction(int.Parse(args[1])); return "{\"ok\":true}";
             case "drag": return Drag(uint.Parse(args[0]), int.Parse(args[1]));
             case "dragpath": return DragPath(uint.Parse(args[0]), Array.ConvertAll(args[1].Split(','), int.Parse), args.Length > 2 && args[2] == "lost", args.Length > 2 && args[2] == "rclick");
             // What the widget answers when Windows asks whether a click on it activates the taskbar (3: no).

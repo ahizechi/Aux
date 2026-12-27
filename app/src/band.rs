@@ -6,6 +6,7 @@
 //! buttons, the notification area and other programs' widgets, found with UI Automation. It draws
 //! with per-pixel alpha (a layered child window) for its rounded corners.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -14,7 +15,6 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VARIANT;
@@ -23,7 +23,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gfx::{self, rect, Align, Font, Gfx, Icon, Paint, Rgb};
+use crate::gfx::{self, rect, Align, Font, Gfx, Icon, Paint, Rgb, Surface};
 use crate::panel::Playing;
 use crate::store::LastPlayed;
 
@@ -62,6 +62,15 @@ pub enum Hit {
     Next,
     /// Starts the last playlist again (when nothing is playing).
     Resume,
+}
+
+impl Hit {
+    pub const ALL: [Hit; 5] = [Hit::Open, Hit::Prev, Hit::Toggle, Hit::Next, Hit::Resume];
+
+    /// Its id for screen readers.
+    pub fn child_id(self) -> i32 {
+        self as i32 + 1
+    }
 }
 
 /// What the widget shows.
@@ -154,25 +163,6 @@ pub struct Band {
     surface: Option<Surface>,
     /// The cover drawn last, as a bitmap for `surface`.
     cover: Option<(String, ID2D1Bitmap)>,
-}
-
-struct Surface {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    rt: ID2D1DCRenderTarget,
-    w: i32,
-    h: i32,
-}
-
-impl Drop for Surface {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bmp.into());
-            let _ = DeleteDC(self.dc);
-        }
-    }
 }
 
 fn taskbar() -> Option<HWND> {
@@ -564,6 +554,35 @@ impl Band {
         self.want.map(|l| (l as f32 / self.scale).round().max(0.0) as u32)
     }
 
+    /// Its controls for a screen reader, left to right: what they are called and where they are, in
+    /// client pixels. `shown` is what it shows.
+    pub fn controls(&self, now: &Playing, shown: &Shown) -> Vec<(Hit, String, RECT)> {
+        let cw = self.size.0 as f32 / self.scale - MARGIN * 2.0;
+        let open = match self.mode {
+            Mode::Song if now.artists.is_empty() => format!("Aux, {}", shown.title),
+            Mode::Song => format!("Aux, {} by {}", shown.title, now.artists),
+            Mode::Resume => format!("Aux, last played {}", shown.title),
+            Mode::Idle => format!("Aux, {}", shown.title),
+        };
+        let mut all = vec![(Hit::Open, open, 0.0)];
+        match self.mode {
+            Mode::Song => all.extend(buttons(cw).map(|(hit, left)| {
+                let name = match hit {
+                    Hit::Prev => "Previous",
+                    Hit::Next => "Next",
+                    _ if now.paused => "Play",
+                    _ => "Pause",
+                };
+                (hit, name.to_string(), left)
+            })),
+            Mode::Resume => all.push((Hit::Resume, format!("Play {}", shown.title), resume_button(cw))),
+            Mode::Idle => {}
+        }
+        let px = |x: f32| ((x + MARGIN) * self.scale).round() as i32;
+        let ends: Vec<f32> = all.iter().skip(1).map(|c| c.2).chain([cw]).collect();
+        all.into_iter().zip(ends).map(|((hit, name, left), end)| (hit, name, RECT { left: px(left), top: 0, right: px(end), bottom: self.size.1 })).collect()
+    }
+
     /// What is under client x (pixels). Each button's area reaches halfway into the gaps.
     pub fn hit(&self, x: i32) -> Hit {
         let cw = self.size.0 as f32 / self.scale - MARGIN * 2.0;
@@ -591,13 +610,12 @@ impl Band {
         if self.surface.as_ref().is_none_or(|s| s.w != pw || s.h != ph) {
             self.surface = None;
             self.cover = None;
-            self.surface = make_surface(g, pw, ph);
+            self.surface = Surface::new(g, pw, ph);
         }
         let Some(surf) = self.surface.as_ref() else { return };
         let rt: &ID2D1RenderTarget = &surf.rt;
         unsafe {
-            let rc = RECT { left: 0, top: 0, right: pw, bottom: ph };
-            if surf.rt.BindDC(surf.dc, &rc).is_err() {
+            if !surf.begin() {
                 return;
             }
             let dpi = 96.0 * self.scale;
@@ -618,10 +636,7 @@ impl Band {
                 self.cover = None;
                 return;
             }
-            let size = SIZE { cx: pw, cy: ph };
-            let src = POINT::default();
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            let _ = UpdateLayeredWindow(self.hwnd, None, None, Some(&size), Some(surf.dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+            surf.show(self.hwnd, None, 255);
         }
     }
 
@@ -858,39 +873,9 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
     }
 }
 
-fn make_surface(g: &Gfx, w: i32, h: i32) -> Option<Surface> {
-    unsafe {
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
-        };
-        let rt = g.d2d.CreateDCRenderTarget(&props).ok()?;
-        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        let dc = CreateCompatibleDC(None);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(dc);
-            return None;
-        };
-        let old = SelectObject(dc, bmp.into());
-        Some(Surface { dc, bmp, old, rt, w, h })
-    }
-}
+/// Set while the taskbar's buttons are looked up. The widget has no buttons of its own for UI
+/// Automation then, or Aux would keep clear of itself.
+pub static LOOKING: AtomicBool = AtomicBool::new(false);
 
 /// The last lookup's buttons, handed from the worker thread to the UI thread.
 static FOUND: Mutex<Option<Vec<(i32, i32)>>> = Mutex::new(None);
@@ -914,7 +899,9 @@ fn start_scanner() -> Option<Sender<(isize, isize)>> {
                     job = newer;
                 }
                 let (tray, notify) = (HWND(job.0 as *mut _), HWND(job.1 as *mut _));
+                LOOKING.store(true, Ordering::SeqCst);
                 let spans = button_spans(&uia, tray);
+                LOOKING.store(false, Ordering::SeqCst);
                 if let Ok(mut f) = FOUND.lock() {
                     *f = Some(spans);
                 }

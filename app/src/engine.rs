@@ -60,6 +60,11 @@ pub fn next_message() -> Option<String> {
     INBOX.with(|q| q.borrow_mut().pop_front())
 }
 
+/// Whether the page is there to answer.
+pub fn ready() -> bool {
+    ENGINE.with(|e| e.borrow().ready)
+}
+
 /// Sends a JSON message to the page, or holds it until the page has loaded.
 pub fn send(json: String) {
     ENGINE.with(|e| {
@@ -134,7 +139,7 @@ pub fn start(host: HWND, notify: HWND, msg: u32, data_dir: &std::path::Path) {
         let env = match (hr, env) {
             (Ok(()), Some(env)) => env,
             _ => {
-                failed("WebView2 could not start. Install or repair the Microsoft Edge WebView2 Runtime.");
+                failed("WebView2 couldn\u{2019}t start. Install or repair the Microsoft Edge WebView2 Runtime, then try again.");
                 return Ok(());
             }
         };
@@ -143,16 +148,16 @@ pub fn start(host: HWND, notify: HWND, msg: u32, data_dir: &std::path::Path) {
             match (hr, controller) {
                 (Ok(()), Some(c)) => {
                     if setup(&env2, c).is_err() {
-                        failed("The player page could not be set up.");
+                        failed("The player page couldn\u{2019}t be set up.");
                     }
                 }
-                _ => failed("WebView2 could not create the player."),
+                _ => failed("WebView2 couldn\u{2019}t create the player."),
             }
             Ok(())
         }));
         unsafe {
             if env.CreateCoreWebView2Controller(HWND(host_raw as *mut _), &handler).is_err() {
-                failed("WebView2 could not create the player.");
+                failed("WebView2 couldn\u{2019}t create the player.");
             }
         }
         Ok(())
@@ -160,7 +165,7 @@ pub fn start(host: HWND, notify: HWND, msg: u32, data_dir: &std::path::Path) {
     let started =
         unsafe { CreateCoreWebView2EnvironmentWithOptions(windows::core::PCWSTR::null(), &folder, &options, &handler) };
     if started.is_err() {
-        failed("The Microsoft Edge WebView2 Runtime is missing. Install it from Microsoft, then start the app again.");
+        failed("The Microsoft Edge WebView2 Runtime is missing. Install it from Microsoft, then try again.");
     }
 }
 

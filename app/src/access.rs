@@ -1,6 +1,6 @@
-//! The flyout's drawn controls exposed to screen readers through Microsoft Active Accessibility
-//! (as in AccountSwitcher). Each control the flyout drew is a child with a name, a role, a state
-//! and, for sliders and the repeat button, a value; the default action presses it.
+//! The drawn controls of the flyout and the taskbar widget exposed to screen readers through
+//! Microsoft Active Accessibility (as in AccountSwitcher). Each control drawn is a child with a name,
+//! a role, a state and, for sliders and the repeat button, a value; the default action presses it.
 
 use std::cell::Cell;
 
@@ -16,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::panel::{Control, ControlKind};
-use crate::{panel_scale, with, App};
+use crate::{band, panel_scale, with, App};
 
 /// A screen reader pressed a control (wparam: its child id).
 pub const WM_ACCESS_ACTION: u32 = WM_APP + 9;
@@ -26,15 +26,45 @@ pub const WM_ACCESS_FOCUS: u32 = WM_APP + 10;
 // Not agile: COM then delivers every call, including a screen reader's from another process, on
 // the UI thread, where the app state lives.
 #[implement(IAccessible, IEnumVARIANT, Agile = false)]
-struct Panel {
+struct Drawn {
     hwnd: HWND,
     position: Cell<usize>,
 }
 
+/// A control of either window, its area in client pixels.
+struct Item {
+    id: i32,
+    name: String,
+    value: Option<String>,
+    kind: ControlKind,
+    area: RECT,
+    focused: bool,
+}
+
+/// The controls `hwnd` shows; None when it is neither window.
+fn items(app: &App, hwnd: HWND) -> Option<Vec<Item>> {
+    if hwnd == app.panel {
+        let s = panel_scale(hwnd);
+        let px = |v: f32| (v * s).round() as i32;
+        let item = |c: Control| Item {
+            id: c.action.child_id(),
+            area: RECT { left: px(c.area.left), top: px(c.area.top), right: px(c.area.right), bottom: px(c.area.bottom) },
+            focused: app.ui.focus == Some(c.action),
+            name: c.name,
+            value: c.value,
+            kind: c.kind,
+        };
+        return Some(app.ui.controls().into_iter().map(item).collect());
+    }
+    let band = app.band.as_ref().filter(|b| b.hwnd == hwnd)?;
+    let item = |(hit, name, area): (band::Hit, String, RECT)| Item { id: hit.child_id(), name, value: None, kind: ControlKind::Button, area, focused: false };
+    Some(band.controls(&app.ui.now, &crate::band_shows(app)).into_iter().map(item).collect())
+}
+
 pub fn object_result(app: &mut App, hwnd: HWND, wparam: WPARAM) -> LRESULT {
     // From now on the flyout tells screen readers what changes.
-    app.access_used = true;
-    let accessible: IAccessible = Panel { hwnd, position: Cell::new(0) }.into();
+    app.access_used |= hwnd == app.panel;
+    let accessible: IAccessible = Drawn { hwnd, position: Cell::new(0) }.into();
     // COM takes the returned object through the system accessibility marshaler.
     unsafe { LresultFromObject(&IAccessible::IID, wparam, &accessible) }
 }
@@ -43,34 +73,26 @@ fn no_value<T>() -> Result<T> {
     Err(S_FALSE.into())
 }
 
-impl Panel {
+impl Drawn {
     fn app<T>(&self, f: impl FnOnce(&App) -> Result<T>) -> Result<T> {
-        with(|app| {
-            if app.panel != self.hwnd || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
-                return Err(CO_E_OBJNOTCONNECTED.into());
-            }
-            f(app)
-        })
-        .ok_or(CO_E_OBJNOTCONNECTED)?
+        with(|app| if unsafe { IsWindowVisible(self.hwnd) }.as_bool() { f(app) } else { Err(CO_E_OBJNOTCONNECTED.into()) }).ok_or(CO_E_OBJNOTCONNECTED)?
     }
 
-    fn control<T>(&self, child: &VARIANT, f: impl FnOnce(&App, &Control) -> Result<T>) -> Result<T> {
+    fn items(&self) -> Result<Vec<Item>> {
+        self.app(|app| items(app, self.hwnd).ok_or(CO_E_OBJNOTCONNECTED.into()))
+    }
+
+    fn control<T>(&self, child: &VARIANT, f: impl FnOnce(&Item) -> Result<T>) -> Result<T> {
         let id = i32::try_from(child)?;
-        self.app(|app| {
-            let controls = app.ui.controls();
-            let control = controls.iter().find(|c| c.action.child_id() == id).ok_or(E_INVALIDARG)?;
-            f(app, control)
-        })
+        f(self.items()?.iter().find(|c| c.id == id).ok_or(E_INVALIDARG)?)
     }
 
     fn command(&self, child: &VARIANT, message: u32) -> Result<()> {
-        self.control(child, |_, control| unsafe {
-            PostMessageW(Some(self.hwnd), message, WPARAM(control.action.child_id() as usize), LPARAM(0))
-        })
+        self.control(child, |control| unsafe { PostMessageW(Some(self.hwnd), message, WPARAM(control.id as usize), LPARAM(0)) })
     }
 }
 
-impl IDispatch_Impl for Panel_Impl {
+impl IDispatch_Impl for Drawn_Impl {
     fn GetTypeInfoCount(&self) -> Result<u32> {
         Ok(0)
     }
@@ -95,7 +117,7 @@ impl IDispatch_Impl for Panel_Impl {
     }
 }
 
-impl IAccessible_Impl for Panel_Impl {
+impl IAccessible_Impl for Drawn_Impl {
     fn accParent(&self) -> Result<IDispatch> {
         let mut parent = std::ptr::null_mut();
         unsafe {
@@ -104,27 +126,27 @@ impl IAccessible_Impl for Panel_Impl {
         }
     }
     fn accChildCount(&self) -> Result<i32> {
-        self.app(|app| Ok(app.ui.controls().len() as i32))
+        Ok(self.items()?.len() as i32)
     }
     fn get_accChild(&self, child: &VARIANT) -> Result<IDispatch> {
-        self.control(child, |_, _| no_value())
+        self.control(child, |_| no_value())
     }
     fn get_accName(&self, child: &VARIANT) -> Result<BSTR> {
         if i32::try_from(child)? == 0 {
-            self.app(|app| Ok(BSTR::from(app.ui.accessible_name())))
+            self.app(|app| Ok(BSTR::from(if self.hwnd == app.panel { app.ui.accessible_name() } else { "Aux" })))
         } else {
-            self.control(child, |_, control| Ok(BSTR::from(control.name.as_str())))
+            self.control(child, |control| Ok(BSTR::from(control.name.as_str())))
         }
     }
     fn get_accValue(&self, child: &VARIANT) -> Result<BSTR> {
         if i32::try_from(child)? == 0 {
             return no_value();
         }
-        self.control(child, |_, control| control.value.as_deref().map(BSTR::from).map_or_else(no_value, Ok))
+        self.control(child, |control| control.value.as_deref().map(BSTR::from).map_or_else(no_value, Ok))
     }
     fn get_accDescription(&self, child: &VARIANT) -> Result<BSTR> {
         if i32::try_from(child)? == 0 {
-            return self.app(|app| app.ui.accessible_status().as_deref().map(BSTR::from).map_or_else(no_value, Ok));
+            return self.app(|app| app.ui.accessible_status().filter(|_| self.hwnd == app.panel).as_deref().map(BSTR::from).map_or_else(no_value, Ok));
         }
         no_value()
     }
@@ -132,12 +154,13 @@ impl IAccessible_Impl for Panel_Impl {
         if i32::try_from(child)? == 0 {
             return Ok((ROLE_SYSTEM_PANE as i32).into());
         }
-        self.control(child, |_, control| {
+        self.control(child, |control| {
             let role = match control.kind {
                 ControlKind::Button => ROLE_SYSTEM_PUSHBUTTON,
                 ControlKind::Choice(_) => ROLE_SYSTEM_RADIOBUTTON,
                 ControlKind::Toggle(_) => ROLE_SYSTEM_CHECKBUTTON,
                 ControlKind::Slider => ROLE_SYSTEM_SLIDER,
+                ControlKind::Text => ROLE_SYSTEM_TEXT,
                 ControlKind::Menu(_) => ROLE_SYSTEM_BUTTONDROPDOWN,
             };
             Ok((role as i32).into())
@@ -146,14 +169,17 @@ impl IAccessible_Impl for Panel_Impl {
     fn get_accState(&self, child: &VARIANT) -> Result<VARIANT> {
         let focused_window = unsafe { GetFocus() } == self.hwnd;
         if i32::try_from(child)? == 0 {
-            return self.app(|_| {
-                let state = STATE_SYSTEM_FOCUSABLE.0 | if focused_window { STATE_SYSTEM_FOCUSED } else { 0 };
+            return self.app(|app| {
+                let focusable = if self.hwnd == app.panel { STATE_SYSTEM_FOCUSABLE.0 } else { 0 };
+                let state = focusable | if focused_window { STATE_SYSTEM_FOCUSED } else { 0 };
                 Ok((state as i32).into())
             });
         }
-        self.control(child, |app, control| {
-            let mut state = STATE_SYSTEM_FOCUSABLE.0;
-            if app.ui.focus == Some(control.action) && focused_window {
+        // The widget never takes the keyboard.
+        let focusable = self.app(|app| Ok(self.hwnd == app.panel))?;
+        self.control(child, |control| {
+            let mut state = if focusable { STATE_SYSTEM_FOCUSABLE.0 } else { 0 };
+            if control.focused && focused_window {
                 state |= STATE_SYSTEM_FOCUSED;
             }
             match control.kind {
@@ -173,7 +199,7 @@ impl IAccessible_Impl for Panel_Impl {
         no_value()
     }
     fn get_accKeyboardShortcut(&self, child: &VARIANT) -> Result<BSTR> {
-        self.control(child, |_, control| match control.kind {
+        self.control(child, |control| match control.kind {
             ControlKind::Slider => Ok(BSTR::from("Left, Right")),
             _ => no_value(),
         })
@@ -190,11 +216,11 @@ impl IAccessible_Impl for Panel_Impl {
         Ok(VARIANT::default())
     }
     fn get_accDefaultAction(&self, child: &VARIANT) -> Result<BSTR> {
-        self.control(child, |_, control| {
+        self.control(child, |control| {
             Ok(BSTR::from(match control.kind {
                 ControlKind::Toggle(_) => "Toggle",
                 ControlKind::Choice(_) => "Select",
-                ControlKind::Slider => return no_value(),
+                ControlKind::Slider | ControlKind::Text => return no_value(),
                 ControlKind::Menu(true) => "Close",
                 ControlKind::Menu(false) => "Open",
                 ControlKind::Button => "Press",
@@ -221,18 +247,13 @@ impl IAccessible_Impl for Panel_Impl {
                 Ok(area)
             })?
         } else {
-            self.control(child, |_, control| {
+            self.control(child, |control| {
                 let mut origin = POINT::default();
                 unsafe {
                     let _ = ClientToScreen(self.hwnd, &mut origin);
                 }
-                let s = panel_scale(self.hwnd);
-                Ok(RECT {
-                    left: origin.x + (control.area.left * s).round() as i32,
-                    top: origin.y + (control.area.top * s).round() as i32,
-                    right: origin.x + (control.area.right * s).round() as i32,
-                    bottom: origin.y + (control.area.bottom * s).round() as i32,
-                })
+                let RECT { left, top, right, bottom } = control.area;
+                Ok(RECT { left: origin.x + left, top: origin.y + top, right: origin.x + right, bottom: origin.y + bottom })
             })?
         };
         unsafe {
@@ -245,18 +266,16 @@ impl IAccessible_Impl for Panel_Impl {
     }
     fn accNavigate(&self, direction: i32, start: &VARIANT) -> Result<VARIANT> {
         let start = i32::try_from(start)?;
-        self.app(|app| {
-            let controls = app.ui.controls();
-            let i = controls.iter().position(|c| c.action.child_id() == start);
-            let control = match direction as u32 {
-                NAVDIR_FIRSTCHILD if start == 0 => controls.first(),
-                NAVDIR_LASTCHILD if start == 0 => controls.last(),
-                NAVDIR_NEXT => i.and_then(|i| controls.get(i + 1)),
-                NAVDIR_PREVIOUS => i.and_then(|i| i.checked_sub(1)).and_then(|i| controls.get(i)),
-                _ => return Err(E_INVALIDARG.into()),
-            };
-            control.map(|c| c.action.child_id().into()).map_or_else(no_value, Ok)
-        })
+        let controls = self.items()?;
+        let i = controls.iter().position(|c| c.id == start);
+        let control = match direction as u32 {
+            NAVDIR_FIRSTCHILD if start == 0 => controls.first(),
+            NAVDIR_LASTCHILD if start == 0 => controls.last(),
+            NAVDIR_NEXT => i.and_then(|i| controls.get(i + 1)),
+            NAVDIR_PREVIOUS => i.and_then(|i| i.checked_sub(1)).and_then(|i| controls.get(i)),
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        control.map(|c| c.id.into()).map_or_else(no_value, Ok)
     }
     fn accHitTest(&self, x: i32, y: i32) -> Result<VARIANT> {
         self.app(|app| {
@@ -268,6 +287,9 @@ impl IAccessible_Impl for Panel_Impl {
             }
             if point.x < 0 || point.y < 0 || point.x >= area.right || point.y >= area.bottom {
                 return Ok(VARIANT::default());
+            }
+            if let Some(b) = app.band.as_ref().filter(|b| b.hwnd == self.hwnd) {
+                return Ok(b.hit(point.x).child_id().into());
             }
             let s = panel_scale(self.hwnd);
             let (x, y) = (point.x as f32 / s, point.y as f32 / s);
@@ -288,22 +310,22 @@ impl IAccessible_Impl for Panel_Impl {
 
 // MSAA child ids stay the same while the list changes, so they aren't consecutive: enumerate the
 // real ones.
-impl IEnumVARIANT_Impl for Panel_Impl {
+impl IEnumVARIANT_Impl for Drawn_Impl {
     fn Next(&self, count: u32, output: *mut VARIANT, fetched: *mut u32) -> HRESULT {
         if output.is_null() || (fetched.is_null() && count != 1) {
             return E_POINTER;
         }
-        let result = self.app(|app| {
+        let result = self.items().map(|items| {
             let position = self.position.get();
             let mut n = 0;
-            for control in app.ui.controls().iter().skip(position).take(count as usize) {
+            for control in items.iter().skip(position).take(count as usize) {
                 unsafe {
-                    output.add(n).write(control.action.child_id().into());
+                    output.add(n).write(control.id.into());
                 }
                 n += 1;
             }
             self.position.set(position + n);
-            Ok(n as u32)
+            n as u32
         });
         match result {
             Ok(n) => {
@@ -322,13 +344,12 @@ impl IEnumVARIANT_Impl for Panel_Impl {
         }
     }
     fn Skip(&self, count: u32) -> HRESULT {
-        match self.app(|app| {
-            let len = app.ui.controls().len();
-            let next = self.position.get().saturating_add(count as usize);
-            self.position.set(next.min(len));
-            Ok(if next <= len { S_OK } else { S_FALSE })
-        }) {
-            Ok(code) => code,
+        match self.items() {
+            Ok(items) => {
+                let next = self.position.get().saturating_add(count as usize);
+                self.position.set(next.min(items.len()));
+                if next <= items.len() { S_OK } else { S_FALSE }
+            }
             Err(error) => error.code(),
         }
     }
@@ -337,7 +358,7 @@ impl IEnumVARIANT_Impl for Panel_Impl {
         Ok(())
     }
     fn Clone(&self) -> Result<IEnumVARIANT> {
-        Ok(Panel { hwnd: self.hwnd, position: Cell::new(self.position.get()) }.into())
+        Ok(Drawn { hwnd: self.hwnd, position: Cell::new(self.position.get()) }.into())
     }
 }
 
@@ -351,7 +372,7 @@ pub struct Announcements {
 
 /// Tells screen readers what changed since the last frame: the focus, the list of controls,
 /// their states, values and names, and the status. Nothing is done until one has asked for the
-/// flyout.
+/// flyout. (The widget can't have the focus, so it is only read when asked.)
 pub fn publish(app: &mut App) {
     if !app.access_used {
         return;

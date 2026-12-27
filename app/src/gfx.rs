@@ -1,12 +1,16 @@
 //! Direct2D + DirectWrite drawing helpers, the Geist font and the theme palette (shared look with
 //! Glide and AccountSwitcher).
 
-use windows::core::{w, Interface, HSTRING};
-use windows::Win32::Foundation::HWND;
+use std::ops::Range;
+
+use windows::core::{w, Interface, BOOL, HSTRING};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub static GEIST: &[u8] = include_bytes!("../assets/Geist-Variable.woff2");
@@ -52,6 +56,8 @@ pub struct Theme {
     pub warn: Rgb,
     /// Status dot: offline.
     pub bad: Rgb,
+    /// How solid `track`, `line` and `edge` are drawn: see-through on glass.
+    pub solid: f32,
 }
 
 /// The accent colours Settings offers: each as drawn, and the darker shade used for accent text on
@@ -84,6 +90,7 @@ impl Theme {
                 dock: Rgb(0x18181B),
                 warn: Rgb(0xF2C14E),
                 bad: Rgb(0xFF8A80),
+                solid: 1.0,
             }
         } else {
             Theme {
@@ -100,6 +107,7 @@ impl Theme {
                 dock: Rgb(0xF0F0F2),
                 warn: Rgb(0xB7791F),
                 bad: Rgb(0xC42B1C),
+                solid: 1.0,
             }
         }
     }
@@ -155,6 +163,9 @@ pub enum Icon {
     Bars,
     /// Liked Songs, which has no cover of its own.
     Heart,
+    Search,
+    /// Empties the search box.
+    Clear,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -240,9 +251,12 @@ impl Gfx {
     /// Lays out `text` in a `w` x `h` box. With `one_line`, it never wraps and ends in an
     /// ellipsis when it doesn't fit.
     fn layout(&self, text: &str, font: Font, w: f32, h: f32, one_line: bool) -> Option<IDWriteTextLayout> {
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.layout_units(&text.encode_utf16().collect::<Vec<u16>>(), font, w, h, one_line)
+    }
+
+    fn layout_units(&self, wide: &[u16], font: Font, w: f32, h: f32, one_line: bool) -> Option<IDWriteTextLayout> {
         unsafe {
-            let layout = self.dw.CreateTextLayout(&wide, self.format(font), w.max(1.0), h.max(1.0)).ok()?;
+            let layout = self.dw.CreateTextLayout(wide, self.format(font), w.max(1.0), h.max(1.0)).ok()?;
             let _ = layout.SetTypography(&self.tnum, DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 });
             if one_line {
                 let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -253,6 +267,13 @@ impl Gfx {
         }
     }
 
+    /// Text being edited, on one line `h` tall however long it is.
+    pub fn line(&self, units: &[u16], font: Font, h: f32) -> Option<Line> {
+        let layout = self.layout_units(units, font, 100_000.0, h, false)?;
+        unsafe { layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER) }.ok()?;
+        Some(Line(layout))
+    }
+
     /// Width and height of `text` wrapped to `width` in this font.
     pub fn measure(&self, text: &str, font: Font, width: f32) -> (f32, f32) {
         let mut m = DWRITE_TEXT_METRICS::default();
@@ -260,6 +281,48 @@ impl Gfx {
             Some(l) if unsafe { l.GetMetrics(&mut m) }.is_ok() => (m.widthIncludingTrailingWhitespace, m.height),
             _ => (0.0, 0.0),
         }
+    }
+}
+
+/// A laid-out line of text being edited. Places in it are UTF-16 units, and distances are from its
+/// left end.
+pub struct Line(IDWriteTextLayout);
+
+impl Line {
+    /// Where the caret goes before the character at `at`, and the characters drawn as one there.
+    fn place(&self, at: usize) -> (f32, Range<usize>) {
+        let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        let _ = unsafe { self.0.HitTestTextPosition(at as u32, false, &mut x, &mut y, &mut m) };
+        let start = m.textPosition as usize;
+        (x, start..start + m.length as usize)
+    }
+
+    pub fn x(&self, at: usize) -> f32 {
+        self.place(at).0
+    }
+
+    /// The place before or after `at`, passing accents and joined emoji in one step.
+    pub fn step(&self, at: usize, back: bool) -> usize {
+        if back {
+            at.checked_sub(1).map_or(0, |i| self.place(i).1.start)
+        } else {
+            self.place(at).1.end.max(at)
+        }
+    }
+
+    /// The place nearest to `x`.
+    pub fn at(&self, x: f32) -> usize {
+        let (mut after, mut inside, mut m) = (BOOL(0), BOOL(0), DWRITE_HIT_TEST_METRICS::default());
+        let _ = unsafe { self.0.HitTestPoint(x, 0.0, &mut after, &mut inside, &mut m) };
+        (m.textPosition + if after.as_bool() { m.length } else { 0 }) as usize
+    }
+
+    /// The stretches a selection covers, as (left, width): several where writing directions mix.
+    pub fn spans(&self, of: Range<usize>) -> Vec<(f32, f32)> {
+        let mut found = [DWRITE_HIT_TEST_METRICS::default(); 16];
+        let mut n = 0;
+        let ok = unsafe { self.0.HitTestTextRange(of.start as u32, of.len() as u32, 0.0, 0.0, Some(&mut found), &mut n) }.is_ok();
+        found.iter().take(if ok { n as usize } else { 0 }).map(|m| (m.left, m.width)).collect()
     }
 }
 
@@ -466,6 +529,14 @@ impl<'a> Paint<'a> {
                 // From the upper left, round through the bottom, to the upper right.
                 line(&arc(12.0, 12.0, 8.0, 225.0, -45.0), stroke);
             }
+            Icon::Search => {
+                crisp(&arc(7.0, 7.0, 4.5, 0.0, 360.0));
+                crisp(&[(10.4, 10.4), (13.5, 13.5)]);
+            }
+            Icon::Clear => {
+                crisp(&[(4.5, 4.5), (11.5, 11.5)]);
+                crisp(&[(11.5, 4.5), (4.5, 11.5)]);
+            }
             Icon::Heart => {
                 // One side, from the point at the foot up and over to the dip; then its mirror.
                 let half = [curve((8.0, 13.5), (4.0, 10.8), (1.5, 8.6), (1.5, 5.9)), curve((1.5, 5.9), (1.5, 3.9), (2.9, 2.5), (4.7, 2.5)), curve((4.7, 2.5), (6.1, 2.5), (7.3, 3.2), (8.0, 4.4))].concat();
@@ -543,8 +614,12 @@ impl<'a> Paint<'a> {
                 Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
             let _ = layout.SetParagraphAlignment(if one_line { DWRITE_PARAGRAPH_ALIGNMENT_CENTER } else { DWRITE_PARAGRAPH_ALIGNMENT_NEAR });
-            self.rt.DrawTextLayout(Vector2 { X: r.left, Y: r.top }, &layout, self.color(c, a), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.rt.DrawTextLayout(Vector2 { X: r.left, Y: r.top }, &layout, self.color(c, a), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
+    }
+
+    pub fn line(&self, l: &Line, x: f32, y: f32, c: Rgb) {
+        unsafe { self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, &l.0, self.color(c, 1.0), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
     }
 
     pub fn clip(&self, r: D2D_RECT_F) {
@@ -553,6 +628,147 @@ impl<'a> Paint<'a> {
 
     pub fn unclip(&self) {
         unsafe { self.rt.PopAxisAlignedClip() };
+    }
+
+    /// Clips to `r`, fading out over the last `by` at its top (as far as `top` says, 0 to 1) and its
+    /// foot. Returns whether it could, for `unclip_soft`; otherwise it is a plain clip.
+    pub fn clip_soft(&self, r: D2D_RECT_F, by: f32, top: f32) -> bool {
+        let h = (r.bottom - r.top).max(1.0);
+        let stop = |position: f32, a: f32| D2D1_GRADIENT_STOP { position, color: Rgb(0).f(a) };
+        let stops = [stop(0.0, 1.0 - top), stop(by / h, 1.0), stop(1.0 - by / h, 1.0), stop(1.0, 0.0)];
+        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: 0.0, Y: r.top }, endPoint: Vector2 { X: 0.0, Y: r.bottom } };
+        let brush = unsafe {
+            self.rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .and_then(|s| self.rt.CreateLinearGradientBrush(&line, None, &s))
+                .and_then(|b| b.cast::<ID2D1Brush>())
+        };
+        let Ok(brush) = brush else {
+            self.clip(r);
+            return false;
+        };
+        let mut layer = D2D1_LAYER_PARAMETERS {
+            contentBounds: r,
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(Some(brush)),
+            ..Default::default()
+        };
+        unsafe {
+            self.rt.PushLayer(&layer, None);
+            std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
+        }
+        true
+    }
+
+    pub fn unclip_soft(&self, soft: bool) {
+        if soft {
+            unsafe { self.rt.PopLayer() };
+        } else {
+            self.unclip();
+        }
+    }
+
+    /// Light spreading from (x, y) over the shape at `r`, `a` strong in the middle.
+    pub fn light(&self, r: D2D_RECT_F, radius: f32, (x, y): (f32, f32), reach: f32, a: f32) {
+        let stop = |position: f32, a: f32| D2D1_GRADIENT_STOP { position, color: Rgb(0xFFFFFF).f(a) };
+        let stops = [stop(0.0, a), stop(0.25, a * 0.75), stop(0.55, a * 0.25), stop(0.8, a * 0.05), stop(1.0, 0.0)];
+        let round = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: x, Y: y }, radiusX: reach, radiusY: reach, ..Default::default() };
+        unsafe {
+            let brush = self
+                .rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .and_then(|s| self.rt.CreateRadialGradientBrush(&round, None, &s));
+            if let Ok(b) = brush {
+                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &b);
+            }
+        }
+    }
+}
+
+/// What a see-through (layered) window shows: pixels with their own opacity, drawn with `rt`.
+pub struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut [u8; 4],
+    pub rt: ID2D1DCRenderTarget,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+impl Surface {
+    pub fn new(g: &Gfx, w: i32, h: i32) -> Option<Surface> {
+        unsafe {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let rt = g.d2d.CreateDCRenderTarget(&props).ok()?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let dc = CreateCompatibleDC(None);
+            let mut bits = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(dc), &pixels(w, h), DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            let old = SelectObject(dc, bmp.into());
+            Some(Surface { dc, bmp, old, bits: bits.cast(), rt, w, h })
+        }
+    }
+
+    /// Readies `rt` for BeginDraw.
+    pub fn begin(&self) -> bool {
+        let rc = RECT { left: 0, top: 0, right: self.w, bottom: self.h };
+        unsafe { self.rt.BindDC(self.dc, &rc) }.is_ok()
+    }
+
+    /// Replaces what it shows with these pixels (BGRA, multiplied by their opacity).
+    pub fn fill(&mut self, px: &[[u8; 4]]) {
+        let n = px.len().min((self.w * self.h) as usize);
+        // The bitmap holds w x h pixels, and nothing is being drawn on it while it is borrowed here.
+        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), self.bits, n) };
+    }
+
+    /// Shows it in `hwnd`, at `at` on the screen if given, `alpha` solid.
+    pub fn show(&self, hwnd: HWND, at: Option<POINT>, alpha: u8) {
+        let size = SIZE { cx: self.w, cy: self.h };
+        let src = POINT::default();
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+        unsafe {
+            let at = at.as_ref().map(|p| p as *const POINT);
+            let _ = UpdateLayeredWindow(hwnd, None, at, Some(&size), Some(self.dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+        }
+    }
+}
+
+/// A w x h picture, top row first, as BGRA bytes.
+pub fn pixels(w: i32, h: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 

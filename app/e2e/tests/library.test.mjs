@@ -47,7 +47,7 @@ test('a library that failed to load says so, and loads when the flyout is opened
   await new Promise(r => setTimeout(r, 1000));
   assert.equal(t.fake.find('GET', '/v1/me/playlists').length, 1, 'no retry loop while the flyout is closed');
   // Opening asks again; that fails too, and a screen reader hears why the list is empty.
-  await app.waitStatus('Could not load your playlists.');
+  await app.waitStatus('Couldn’t load your playlists.');
   assert.equal(t.fake.find('GET', '/v1/me/playlists').length, 2, 'opening the flyout asked again');
   await app.hide();
   await app.waitFor('Playlist 1, 5 songs');
@@ -76,6 +76,6 @@ test('rate limiting waits for Retry-After and then loads', async () => {
 test('an account without Premium is told Premium is needed', async () => {
   t.fake.state.user.product = 'free';
   const app = await t.start({ signedIn: true });
-  await app.waitStatus('Spotify Premium is needed to play here.');
+  await app.waitStatus('Spotify Premium is needed to play.');
   await app.waitFor('Try again');
 });

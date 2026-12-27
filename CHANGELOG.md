@@ -4,6 +4,32 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- Search: click the magnifying glass at the top of the panel, or just start typing, to find songs from all of Spotify.
+  The one you pick plays from its album. Aux forgets what you typed, and what it found, when you leave the search.
+- Two looks to choose in Settings, both off until you tick them. **Cover colour** gives the panel the colours of the
+  cover of the song playing. **Glass** makes the whole panel a sheet of glass, with the desktop showing softly through
+  it. It shows the desktop as it was when you opened the panel; that picture stays in memory, and is gone once you close it.
+- Screen readers can read the player on the taskbar and press its buttons.
+
+### Changed
+
+- The rows in Settings are a little closer together, to fit the new choices.
+- Shorter wording across the panel, and Settings shows Aux's version even when it is up to date.
+
+### Fixed
+
+- The play button on the taskbar starts your last playlist with one of its own songs. After Spotify had carried on with
+  other music, it could ask for a song that isn't in the playlist, and nothing played.
+- When Spotify turns down the player's sign-in, Aux signs the player in again by itself, and says so if that fails.
+- Emoji in playlist and song names show in colour.
+
+### Security
+
+- Aux checks the size of every cover it is sent before using it. A hostile script in Spotify's player page could have
+  crashed Aux with a wrong one.
+
 ## [0.4.1] - 2026-12-26
 
 ### Changed

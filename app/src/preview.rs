@@ -3,10 +3,11 @@
 //! adds no tray icon and touches no stored settings, so it can run beside a running copy. Used to
 //! compare the build with the approved design.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use windows::core::{Result, HSTRING};
+use windows::core::{Interface, Result, HSTRING};
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -17,7 +18,54 @@ use windows_numerics::Matrix3x2;
 
 use crate::band;
 use crate::gfx::{self, Gfx, Paint, Rgb, Theme};
-use crate::panel::{Flags, Img, Playing, Playlist, Status, Track, Tracks, Ui, View, Act};
+use crate::glass::Sheet;
+use crate::panel::{Flags, Found, Img, Playing, Playlist, Status, Track, Tracks, Ui, View, Act};
+
+thread_local! {
+    static WANTED: Cell<bool> = const { Cell::new(false) };
+    /// The flyout's last kept frame: its width in pixels, and BGRA pixels.
+    static FRAME: RefCell<(u32, Vec<u8>)> = const { RefCell::new((0, Vec::new())) };
+}
+
+/// Keeps the next frame the flyout draws, for `colour_at`. The e2e tests' copies run on a desktop
+/// that is never shown, where Windows has no picture of the window to capture.
+pub fn want_frame() {
+    WANTED.set(true);
+}
+
+/// Keeps this frame if it is wanted; called once it is drawn, before EndDraw.
+pub fn keep_frame(rt: &ID2D1RenderTarget) {
+    if WANTED.take() {
+        FRAME.set(read(rt).unwrap_or_default());
+    }
+}
+
+fn read(rt: &ID2D1RenderTarget) -> Result<(u32, Vec<u8>)> {
+    unsafe {
+        let ctx: ID2D1DeviceContext = rt.cast()?;
+        let size = rt.GetPixelSize();
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: rt.GetPixelFormat(),
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let copy = ctx.CreateBitmap(size, None, 0, &props)?;
+        copy.CopyFromRenderTarget(None, rt, None)?;
+        let m = copy.Map(D2D1_MAP_OPTIONS_READ)?;
+        let rows = std::slice::from_raw_parts(m.bits, (m.pitch * size.height) as usize);
+        let px = rows.chunks_exact(m.pitch as usize).flat_map(|r| &r[..size.width as usize * 4]).copied().collect();
+        copy.Unmap()?;
+        Ok((size.width, px))
+    }
+}
+
+/// The kept frame's colour at a pixel as 0xRRGGBB, or -1 outside it.
+pub fn colour_at(x: u32, y: u32) -> isize {
+    FRAME.with_borrow(|(w, px)| match px.get(((y * w + x) * 4) as usize..) {
+        Some([b, g, r, _, ..]) if x < *w => isize::from(*r) << 16 | isize::from(*g) << 8 | isize::from(*b),
+        _ => -1,
+    })
+}
 
 /// The previews' display scaling: 150%, or AUX_PREVIEW_SCALE (1 shows what a 100% screen does).
 fn scale() -> f32 {
@@ -71,7 +119,7 @@ fn cover(c1: u32, c2: u32) -> Img {
 const LIKED_URI: &str = "spotify:user:sample:collection";
 
 fn sample_ui() -> Ui {
-    let mut ui = Ui::new(0.6, Flags { startup: true, keys: true, theme: 0, accent: 0, band_text: true }, true);
+    let mut ui = Ui::new(0.6, Flags { startup: true, keys: true, theme: 0, accent: 0, band_text: true, ..Default::default() }, true);
     ui.status = Status::Ready;
     ui.scale = scale();
     ui.viewport = crate::panel::HEIGHT;
@@ -99,6 +147,50 @@ fn sample_ui() -> Ui {
     ui.tracks.insert("p0".into(), Tracks { items, readable: true, loading: false, ..Default::default() });
     ui
 }
+
+type State = (&'static str, fn(&mut Ui));
+
+/// The search open with `text` typed, and the first `n` sample songs found.
+fn searching(ui: &mut Ui, text: &str, n: usize) {
+    ui.view = View::Search;
+    ui.focus = Some(Act::SearchBox);
+    ui.search.caret = true;
+    ui.search.field.insert(&text.encode_utf16().collect::<Vec<u16>>());
+    ui.search.asked = ui.search.query();
+    let song = |(j, &(name, artists, ms)): (usize, &(&str, &str, u64))| Found {
+        track: Track { name: name.into(), artists: artists.into(), uri: format!("spotify:track:t{j}"), ms },
+        album: String::new(),
+        img: format!("sample:list{}", j % LISTS.len()),
+    };
+    ui.search.found = SONGS.iter().enumerate().take(n).map(song).collect();
+}
+
+/// The search in each of its states.
+const SEARCHES: [State; 7] = [
+    ("search", |ui| searching(ui, "", 0)),
+    ("search-found", |ui| searching(ui, "neon hours", 10)),
+    ("search-long", |ui| {
+        searching(ui, "a very long search that does not fit in the box at all", 10);
+        ui.search.field.go(44, true);
+        ui.hover = Some(Act::Track(1));
+        ui.scroll = 60.0;
+    }),
+    ("search-loading", |ui| {
+        searching(ui, "neon", 0);
+        ui.search.loading = true;
+        ui.hover = Some(Act::ClearSearch);
+    }),
+    ("search-none", |ui| searching(ui, "nothing like it", 0)),
+    ("search-failed", |ui| {
+        searching(ui, "neon", 0);
+        ui.search.msg = Some("Couldn\u{2019}t search. Press Enter to try again.".into());
+    }),
+    ("search-focus", |ui| {
+        searching(ui, "neon", 3);
+        ui.keyboard = true;
+        ui.focus = Some(Act::Track(1));
+    }),
+];
 
 fn playing(paused: bool) -> Playing {
     Playing {
@@ -158,16 +250,98 @@ fn save(g: &Gfx, w: f32, h: f32, path: &Path, draw: impl FnOnce(&Paint)) -> Resu
 }
 
 fn flyout(g: &Gfx, dir: &Path, name: &str, dark: bool, setup: impl FnOnce(&mut Ui)) -> Result<()> {
+    flyout_over(g, dir, name, dark, Desktop::Usual, setup)
+}
+
+/// What is behind a flyout made of glass.
+#[derive(Clone, Copy)]
+enum Desktop {
+    /// A wallpaper with a document window partly behind the flyout.
+    Usual,
+    Plain(u32),
+    /// A page of large text, black on white or the other way round.
+    Text(bool),
+}
+
+impl Desktop {
+    fn draw(self, p: &Paint, w: f32, h: f32, dark: bool) {
+        match self {
+            Desktop::Usual => {
+                let (a, b, c, d) = if dark { (0x10243F, 0x5B2A6E, 0xE0785A, 0x2F7F8F) } else { (0x8FC6F0, 0xF3C6D8, 0xF7B267, 0x4F9DDB) };
+                crate::look::gradient(p, gfx::rect(0.0, 0.0, w, h), Rgb(a), Rgb(b));
+                p.circle(60.0, 330.0, 95.0, Rgb(c), 1.0);
+                p.circle(330.0, 90.0, 80.0, Rgb(d), 1.0);
+                p.fill(gfx::rect(150.0, 175.0, 260.0, 190.0), 8.0, Rgb(if dark { 0x1B1D22 } else { 0xFFFFFF }), 1.0);
+                for i in 0..9 {
+                    p.fill(gfx::rect(166.0, 193.0 + i as f32 * 18.0, 170.0 - (i % 3) as f32 * 28.0, 5.0), 2.5, Rgb(0x8A8F99), 0.8);
+                }
+            }
+            Desktop::Plain(c) => p.fill(gfx::rect(0.0, 0.0, w, h), 0.0, Rgb(c), 1.0),
+            Desktop::Text(black) => {
+                let (page, ink) = if black { (0xFFFFFF, 0) } else { (0, 0xFFFFFF) };
+                p.fill(gfx::rect(0.0, 0.0, w, h), 0.0, Rgb(page), 1.0);
+                for i in 0..(h / 26.0) as i32 {
+                    p.text("The quick brown fox jumps over the lazy dog", gfx::Font::Title, gfx::rect(-8.0 * (i % 4) as f32, i as f32 * 26.0, 700.0, 26.0), Rgb(ink), gfx::Align::Left, true);
+                }
+            }
+        }
+    }
+}
+
+fn flyout_over(g: &Gfx, dir: &Path, name: &str, dark: bool, desktop: Desktop, setup: impl FnOnce(&mut Ui)) -> Result<()> {
     let mut ui = sample_ui();
     setup(&mut ui);
     let t = Theme::new(dark, ui.flags.accent);
-    let h = crate::panel::HEIGHT;
+    let (w, h) = (crate::panel::WIDTH, crate::panel::HEIGHT);
     ui.viewport = h;
     let path = dir.join(format!("flyout-{name}-{}.png", if dark { "dark" } else { "light" }));
-    save(g, crate::panel::WIDTH, h, &path, |p| {
-        p.fill(gfx::rect(0.0, 0.0, crate::panel::WIDTH, h), 0.0, t.bg, 1.0);
+    if !ui.flags.glass {
+        return save(g, w, h, &path, |p| {
+            p.fill(gfx::rect(0.0, 0.0, w, h), 0.0, t.bg, 1.0);
+            ui.render(p, &t, Instant::now());
+        });
+    }
+    let around = Sheet::around(scale()) as f32 / scale();
+    save(g, w + around * 2.0, h + around * 2.0, &path, |p| {
+        let (dw, dh) = (w + around * 2.0, h + around * 2.0);
+        desktop.draw(p, dw, dh, dark);
+        ui.sheet = sheet_of(p.rt, w, h);
+        let place = Matrix3x2::translation(around, around);
+        unsafe { p.rt.SetTransform(&place) };
         ui.render(p, &t, Instant::now());
+        // Making the glass also makes its shadow, which in the app is a window under the flyout: so the
+        // desktop and the shadow go down first, then the flyout again.
+        if let Some((sw, _, px)) = ui.sheet.as_mut().and_then(|s| s.take_shadow()) {
+            unsafe { p.rt.SetTransform(&Matrix3x2::identity()) };
+            desktop.draw(p, dw, dh, dark);
+            if let Some(b) = picture(p.rt, sw as u32, px.as_flattened()) {
+                unsafe { p.rt.DrawBitmap(&b, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None) };
+            }
+            unsafe { p.rt.SetTransform(&place) };
+            ui.render(p, &t, Instant::now());
+        }
+        unsafe { p.rt.SetTransform(&Matrix3x2::identity()) };
     })
+}
+
+/// A sheet of glass over what is drawn so far, with room for its shadow around a w x h flyout.
+fn sheet_of(rt: &ID2D1RenderTarget, w: f32, h: f32) -> Option<Sheet> {
+    let (rw, px) = read(rt).ok()?;
+    let m = Sheet::around(scale()) * 2;
+    let (w, h) = ((w * scale()).round() as usize + m as usize, (h * scale()).round() as usize + m as usize);
+    let rows = px.as_chunks::<4>().0.chunks_exact(rw as usize).take(h);
+    Sheet::from(w, h, rows.flat_map(|r| &r[..w]).copied().collect())
+}
+
+/// A bitmap of BGRA pixels `w` wide, at the target's own scale.
+fn picture(rt: &ID2D1RenderTarget, w: u32, px: &[u8]) -> Option<ID2D1Bitmap> {
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0 * scale(),
+        dpiY: 96.0 * scale(),
+    };
+    let size = D2D_SIZE_U { width: w, height: px.len() as u32 / 4 / w };
+    unsafe { rt.CreateBitmap(size, Some(px.as_ptr() as *const _), w * 4, &props) }.ok()
 }
 
 /// One widget state: what's playing, the last playlist, signed out, the button under the pointer,
@@ -241,6 +415,23 @@ fn bench(g: &Gfx) -> Result<()> {
             let mut ui = sample_ui();
             ui.now = playing(false);
             ui.view = view;
+            // AUX_LOOK=cover,glass turns on those choices.
+            let look = std::env::var("AUX_LOOK").unwrap_or_default();
+            ui.flags.cover_colour = look.contains("cover");
+            ui.flags.glass = look.contains("glass");
+            if ui.flags.glass {
+                let m = Sheet::around(scale()) as usize * 2;
+                let (w, h) = (pw as usize + m, ph as usize + m);
+                let noise = (0..w * h).map(|i| ((i as u32).wrapping_mul(0x9E37_79B1) >> 8).to_le_bytes()).collect();
+                ui.sheet = Sheet::from(w, h, noise);
+                let t0 = Instant::now();
+                rt.BeginDraw();
+                if let Ok(p) = Paint::new(&rt, g) {
+                    ui.render(&p, &t, Instant::now());
+                }
+                rt.EndDraw(None, None)?;
+                println!("bench {name}: {:.1} ms for the first frame, which makes the glass", t0.elapsed().as_secs_f64() * 1000.0);
+            }
             let frames = 200;
             let mut parts = [0f64; 2];
             for i in 0..frames + 10 {
@@ -304,6 +495,104 @@ pub fn run(dir: Option<&String>) {
             ui.playlists = None;
         }));
         results.push(widgets(&g, &dir, !dark));
+        // The hardest desktops to read the glass over.
+        let (against, text) = if dark { (0xFFFFFF, true) } else { (0, false) };
+        for (name, desktop) in [("glass-plain", Desktop::Plain(against)), ("glass-text", Desktop::Text(text)), ("glass-yellow", Desktop::Plain(0xFFE000))] {
+            results.push(flyout_over(&g, &dir, name, dark, desktop, |ui| {
+                ui.now = playing(false);
+                ui.flags.glass = true;
+                ui.frosted = false;
+            }));
+        }
+        for (name, desktop) in [("glass-search-plain", Desktop::Plain(against)), ("glass-search-text", Desktop::Text(text))] {
+            results.push(flyout_over(&g, &dir, name, dark, desktop, |ui| {
+                ui.flags.glass = true;
+                searching(ui, "", 0);
+                ui.search.caret = false;
+            }));
+        }
+        // Every other screen in glass.
+        let states: [State; 12] = [
+            ("pressed", |ui| {
+                (ui.glow, ui.touched) = (1.0, (150.0, 218.0));
+                ui.hover = Some(Act::Playlist(4));
+                ui.pressed = ui.hover;
+                ui.toast = Some("Added to Late drive".into());
+            }),
+            ("frosted", |ui| ui.frosted = true),
+            ("scrolled", |ui| {
+                ui.scroll = 65.0;
+                ui.vol_open = true;
+            }),
+            ("focus", |ui| {
+                ui.keyboard = true;
+                ui.focus = Some(Act::Playlist(1));
+            }),
+            ("offline", |ui| ui.status = Status::Failed),
+            ("nothing", |ui| ui.now = Playing::default()),
+            ("empty", |ui| ui.playlists = Some(Vec::new())),
+            ("connecting", |ui| {
+                ui.status = Status::Connecting;
+                ui.now = Playing::default();
+                ui.playlists = None;
+            }),
+            ("signedout", |ui| {
+                ui.status = Status::SignedOut;
+                ui.remembered = false;
+                ui.playlists = None;
+            }),
+            ("waiting", |ui| {
+                ui.status = Status::Waiting;
+                ui.remembered = false;
+                ui.playlists = None;
+            }),
+            ("failed", |ui| {
+                ui.status = Status::Failed;
+                ui.remembered = false;
+                ui.playlists = None;
+                ui.status_msg = "Spotify Premium is needed to play.".into();
+            }),
+            ("allow-liked", |ui| {
+                ui.view = View::Playlist(0);
+                ui.tracks.insert("liked".into(), crate::panel::Tracks { ask: true, ..Default::default() });
+                ui.allowing = true;
+            }),
+        ];
+        for (name, setup) in SEARCHES {
+            results.push(flyout(&g, &dir, name, dark, |ui| {
+                ui.now = playing(false);
+                setup(ui);
+            }));
+        }
+        for (name, setup) in states.into_iter().chain(SEARCHES) {
+            results.push(flyout(&g, &dir, &format!("glass-{name}"), dark, |ui| {
+                ui.now = playing(false);
+                ui.flags.glass = true;
+                ui.frosted = false;
+                setup(ui);
+            }));
+        }
+        // The cover's colour and the glass, apart and together, over blue, red and grey covers.
+        for (name, cover_colour, glass, song) in [("cover", true, false, 0), ("glass", false, true, 0), ("both", true, true, 0), ("both-red", true, true, 3), ("both-grey", true, true, 4)] {
+            let on = move |ui: &mut Ui| {
+                ui.now = Playing { img: format!("sample:list{song}"), ..playing(false) };
+                ui.flags.cover_colour = cover_colour;
+                ui.flags.glass = glass;
+                ui.frosted = false;
+            };
+            results.push(flyout(&g, &dir, name, dark, on));
+            if song == 0 {
+                results.push(flyout(&g, &dir, &format!("{name}-songs"), dark, |ui| {
+                    on(ui);
+                    ui.view = View::Playlist(1);
+                    ui.vol_open = true;
+                }));
+                results.push(flyout(&g, &dir, &format!("{name}-settings"), dark, |ui| {
+                    on(ui);
+                    ui.view = View::Settings;
+                }));
+            }
+        }
     }
     results.push(flyout(&g, &dir, "nothing", true, |_| {}));
     // Names as awkward as a library's can be, and lists with nothing to show.
@@ -399,7 +688,7 @@ pub fn run(dir: Option<&String>) {
     }));
     results.push(flyout(&g, &dir, "no-premium", true, |ui| {
         ui.status = Status::Failed;
-        ui.status_msg = "Spotify Premium is needed to play here.".into();
+        ui.status_msg = "Spotify Premium is needed to play.".into();
     }));
     results.push(flyout(&g, &dir, "waiting", true, |ui| {
         ui.status = Status::Waiting;
@@ -410,7 +699,7 @@ pub fn run(dir: Option<&String>) {
         ui.status = Status::Failed;
         ui.remembered = false;
         ui.playlists = None;
-        ui.status_msg = "The Microsoft Edge WebView2 Runtime is missing. Install it from Microsoft, then start the app again.".into();
+        ui.status_msg = "The Microsoft Edge WebView2 Runtime is missing. Install it from Microsoft, then try again.".into();
     }));
     let failed = results.iter().filter(|r| r.is_err()).count();
     for e in results.iter().filter_map(|r| r.as_ref().err()) {

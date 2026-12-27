@@ -66,6 +66,9 @@ function adopt(j) {
   if (j.refresh_token && j.refresh_token !== refresh) { refresh = j.refresh_token; send({ t: 'refresh', token: refresh }); }
 }
 async function finishSignIn(code, state, error) {
+  // Two requests to allow more, close together: this answers the older one, and the newer is still
+  // open in the browser.
+  if (refresh && verifier && state !== authState) return;
   // Already signed in: this one was to allow more, and failing leaves the sign-in as it is.
   const more = refresh ? waiting : null;
   waiting = null;
@@ -129,7 +132,10 @@ async function api(path, opts = {}, retried = false) {
   const r = await fetch(path.startsWith('https:') ? path : 'https://api.spotify.com/v1/' + path,
     { ...opts, headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' } });
   if (r.status === 401 && !retried) { access = null; return api(path, opts, true); }
-  if (r.status === 429 && !retried) {
+  if (r.status === 429 && !retried && !opts.once) {
+    // Used up for longer than a moment: asking again wouldn't help.
+    const said = await r.clone().json().catch(() => ({}));
+    if (JSON.stringify(said).includes('QUOTA_EXCEEDED')) return r;
     const wait = Math.min(30, Number(r.headers.get('Retry-After')) || 2);
     await new Promise(res => setTimeout(res, wait * 1000));
     return api(path, opts, true);
@@ -183,7 +189,7 @@ async function loadPlaylists() {
     // A song added while this loaded may be missing from it.
     if (before !== songsAdded) return loadPlaylists();
     send({ t: 'playlists', items, plan: me.product || '' });
-  } catch (e) { log('playlists: ' + e.message); if (asked === session) send({ t: 'playlists', items: null, msg: 'Could not load your playlists.' }); }
+  } catch (e) { log('playlists: ' + e.message); if (asked === session) send({ t: 'playlists', items: null, msg: 'Couldn’t load your playlists.' }); }
 }
 async function loadTracks(id) {
   // Songs stay right when the same account signs in again (to allow adding), so `me` decides.
@@ -207,7 +213,7 @@ async function loadTracks(id) {
     if (id === LIKED && next) reply({ items: out, readable: true });
     while (next && out.length < MAX_ITEMS) { const page = await apiJson(next); add(page); next = page.next; }
     reply({ items: out, readable: true });
-  } catch (e) { log('tracks: ' + e.message); reply({ items: [], readable: false, msg: 'Could not load the songs.' }); }
+  } catch (e) { log('tracks: ' + e.message); reply({ items: [], readable: false, msg: 'Couldn’t load the songs.' }); }
   function add(page) {
     for (const it of page.items || []) {
       const tr = it && (it.item || it.track);
@@ -216,6 +222,32 @@ async function loadTracks(id) {
         uri: tr.uri || '', ms: tr.duration_ms || 0 });
     }
   }
+}
+// Songs from all of Spotify, for the search box (its `n`th search). Each comes with its album, which it plays from.
+// Nothing is kept here. Once Spotify says it is asked too often, nothing more is asked until its
+// time is up.
+const SEARCH_WAIT = 60;
+let searchAfter = 0;
+async function search(n, q) {
+  const reply = r => send({ t: 'found', n, ...r });
+  const limited = () => reply({ msg: 'Spotify is limiting searches just now. Try again in a while.' });
+  if (Date.now() < searchAfter) { limited(); return; }
+  try {
+    const r = await api('search?type=track&limit=10&q=' + encodeURIComponent(q), { once: true, cache: 'no-store' }); // no-store: the words stay out of the disk cache
+    if (r.status === 429) {
+      searchAfter = Date.now() + (Number(r.headers.get('Retry-After')) || SEARCH_WAIT) * 1000;
+      limited();
+      return;
+    }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const page = await r.json(), items = [];
+    for (const tr of page.tracks && page.tracks.items || []) {
+      if (!tr || !tr.uri || !tr.album || !tr.album.uri) continue;
+      items.push({ name: tr.name || '', artists: (tr.artists || []).map(a => a.name).join(', '),
+        uri: tr.is_playable === false ? '' : tr.uri, ms: tr.duration_ms || 0, album: tr.album.uri, img: pickImage(tr.album.images, 56) });
+    }
+    reply({ items });
+  } catch (e) { log('search: ' + e.message); reply({ msg: 'Couldn’t search. Press Enter to try again.' }); }
 }
 // Sends the browser to Spotify to allow more than this sign-in may do, for `what` (see `waiting`).
 // False when the sign-in changed meanwhile.
@@ -250,7 +282,7 @@ async function addSong(m, asked) {
 
 // ---- Player ------------------------------------------------------------------------------------
 async function start() {
-  try { await token(); } catch (e) { if (!refresh) return; status('error', 'Could not reach Spotify. Retrying…'); setTimeout(start, 15000); return; }
+  try { await token(); } catch (e) { if (!refresh) return; status('error', 'Couldn’t reach Spotify. Retrying…'); setTimeout(start, 15000); return; }
   status('connecting');
   loadPlaylists();
   if (player) { if (deviceId) status('ready'); return; }
@@ -258,21 +290,36 @@ async function start() {
     sdkLoaded = true;
     const sc = document.createElement('script');
     sc.src = 'https://sdk.scdn.co/spotify-player.js';
-    sc.onerror = () => { sdkLoaded = false; status('error', 'Could not load Spotify’s player. Retrying…'); setTimeout(start, 15000); };
+    sc.onerror = () => { sdkLoaded = false; status('error', 'Couldn’t load Spotify’s player. Retrying…'); setTimeout(start, 15000); };
     document.body.appendChild(sc);
   } else if (window.Spotify) makePlayer();
 }
 window.onSpotifyWebPlaybackSDKReady = makePlayer;
+const RETRY = 2000, AUTH_TRIES = 4;
+// The player waits for as long as this takes: a renewal that fails (offline, say) is tried again.
+async function playerToken(p, cb) {
+  for (let wait = RETRY; ; wait = Math.min(wait * 2, 30000)) {
+    try { cb(await token()); return; } catch (e) { log('player token: ' + e.message); }
+    await new Promise(r => setTimeout(r, wait));
+    if (p() !== player || !refresh) return;
+  }
+}
 function makePlayer() {
   if (player || !refresh) return;
-  player = new Spotify.Player({ name: DEVICE_NAME, volume: gain(volume), getOAuthToken: cb => token().then(cb, () => {}) });
-  player.addListener('ready', ({ device_id }) => { deviceId = device_id; status('ready'); log('player ready');
+  let refusals = 0;
+  const mine = player = new Spotify.Player({ name: DEVICE_NAME, volume: gain(volume), getOAuthToken: cb => playerToken(() => mine, cb) });
+  player.addListener('ready', ({ device_id }) => { deviceId = device_id; refusals = 0; status('ready'); log('player ready');
     if (autoplay) { autoplay = false; apiJson('me/playlists?limit=1').then(p => p.items && p.items[0] && cmd({ t: 'play', context: p.items[0].uri })); } });
   player.addListener('not_ready', () => { deviceId = null; status('reconnecting'); });
   // These two can't fix themselves: the app says so and offers Retry.
   player.addListener('initialization_error', e => status('failed', 'This PC can’t run Spotify’s player: ' + e.message));
-  player.addListener('authentication_error', e => { log('auth: ' + e.message); access = null; });
-  player.addListener('account_error', () => status('failed', 'Spotify Premium is needed to play here.'));
+  // Its token was turned down: it connects again with a new one, unless it still works.
+  player.addListener('authentication_error', e => {
+    log('auth: ' + e.message); access = null;
+    if (!deviceId && ++refusals >= AUTH_TRIES) { status('failed', 'Spotify won’t let the player sign in.'); return; }
+    setTimeout(() => { if (player === mine && !deviceId) mine.connect(); }, RETRY * (refusals || 1));
+  });
+  player.addListener('account_error', () => status('failed', 'Spotify Premium is needed to play.'));
   player.addListener('playback_error', e => send({ t: 'error', msg: 'Couldn’t play that: ' + e.message }));
   player.addListener('autoplay_failed', () => send({ t: 'error', msg: 'Windows blocked playback. Press play again.' }));
   player.addListener('player_state_changed', s => { lastState = s; states++; sendState(s); stateSeen(); });
@@ -306,10 +353,12 @@ if ('mediaSession' in navigator) {
 }
 
 const here = () => !!(lastState && lastState.track_window && lastState.track_window.current_track);
-async function playHere(body) {
+// With `last`, the song asked for may no longer be there: refused, it starts from the first one.
+async function playHere(body, last) {
   if (!deviceId) { send({ t: 'error', msg: 'The player isn’t ready yet.' }); return; }
   if (player) player.activateElement();
   const r = await api('me/player/play?device_id=' + deviceId, { method: 'PUT', body: JSON.stringify(body) });
+  if (last && r.status >= 400 && r.status < 500 && r.status !== 429) return playHere({ ...body, offset: { position: 0 } });
   if (!r.ok) failed(r.status === 404 ? 'Spotify lost the player. Try again in a moment.' : 'Couldn’t start playback (HTTP ' + r.status + ').');
   return r.ok;
 }
@@ -376,6 +425,7 @@ async function cmd(m) {
       case 'signOut': signOut(); break;
       case 'playlists': loadPlaylists(); break;
       case 'tracks': loadTracks(m.id); break;
+      case 'search': search(m.n, m.q); break;
       case 'add': await addSong(m); break;
       case 'liked': await askFor(m); break;
       case 'play': {
@@ -389,7 +439,7 @@ async function cmd(m) {
         const body = { context_uri: m.context };
         if (m.uri) body.offset = { uri: m.uri };
         else if (m.offset >= 0) body.offset = { position: m.offset };
-        if (!await playHere(body) || !m.shuffle) break;
+        if (!await playHere(body, m.last) || !m.shuffle) break;
         if (!await startedAfter(since, m.context) || mine !== plays) break;
         if (!await setMode('shuffle', true)) { failed('Couldn’t change shuffle.'); break; }
         // How many songs it has isn't known, so no random one could be asked for: go on to one.

@@ -5,7 +5,8 @@
 // window stacking and hit testing that decide where a click goes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ID, VK, regValue, until } from '../lib/app.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { ID, ROLE, VK, regValue, until } from '../lib/app.mjs';
 import { suite } from '../lib/suite.mjs';
 
 const t = suite({ taskbar: true });
@@ -273,6 +274,33 @@ test('with nothing playing, the Play key plays the last playlist again, like the
   await until(() => t.fake.playback.paused, 'the key to pause it');
 });
 
+test('a screen reader finds the widget’s controls by name and can press them', async () => {
+  const app = await t.start({ signedIn: true, settings: { LastPlaylist: 'spotify:playlist:pl0000', LastName: 'Playlist 1', LastTrack: 'spotify:track:t0x2' } });
+  await app.waitFor('Playlist 1, 5 songs');
+  await until(() => t.fake.device, 'the player to register its device with Spotify');
+  await app.waitStatus(null);
+  await app.hide();
+  await app.placed();
+  const names = async () => (await app.bandControls()).map(c => c.name);
+  assert.deepEqual(await names(), ['Aux, last played Playlist 1', 'Play Playlist 1']);
+  await app.bandPress('Play Playlist 1');
+  await waitPlayback(p => p.index === 2 && !p.paused, 'the last song to play');
+  await until(async () => (await names()).includes('Pause'), 'the widget to show the song');
+  assert.deepEqual(await names(), ['Aux, Song 1.3 by Artist 3', 'Previous', 'Pause', 'Next']);
+  assert.ok((await app.bandControls()).every(c => c.role === ROLE.button), 'they are buttons');
+  await app.bandPress('Pause');
+  await waitPlayback(p => p.paused, 'Spotify to pause');
+  await app.bandPress('Next');
+  await waitPlayback(p => p.index === 3, 'the next song');
+  // It opens the flyout. When something in the taskbar changes, the widget (checking every 3 s) looks
+  // for the taskbar's buttons again: its own aren't among them, so it stays put.
+  const at = (await app.band()).left;
+  await app.bandPress('Aux, Song 1.4 by Artist 4');
+  await until(async () => (await t.driver.cmd('tree')).visible, 'the flyout to open');
+  await t.driver.cmd('neighbour 20 60');
+  for (const end = Date.now() + 4500; Date.now() < end; await sleep(100)) assert.equal((await app.band()).left, at);
+});
+
 test('right-clicking the widget offers only Quit Aux, which quits', async () => {
   const app = await t.start();
   await app.placed();
@@ -281,4 +309,26 @@ test('right-clicking the widget offers only Quit Aux, which quits', async () => 
   await t.driver.cmd('menu-pick');
   await until(() => app.proc.exitCode !== null, 'Aux to quit');
   assert.equal(app.proc.exitCode, 0);
+});
+
+test('with no player to answer, a search says so, and showing the flyout again empties it', async () => {
+  // WebView2 looks for its browser in this folder, and there is none.
+  const app = await t.start({
+    signedIn: true,
+    settings: { Theme: 2, LastPlaylist: 'spotify:playlist:pl0000', LastName: 'Playlist 1' },
+    env: { WEBVIEW2_BROWSER_EXECUTABLE_FOLDER: 'C:\\no-such-folder' },
+  });
+  await app.waitStatus(/WebView2 .*Install/);
+  await app.placed();
+  await app.press('Search');
+  await app.type('meadow');
+  await sleep(900); // longer than typing has to pause
+  // Below the failure and the search's own note, loading rows would show their covers down this column.
+  const [plain, ...column] = await app.pixels([3, 200], ...Array.from({ length: 14 }, (_, i) => [30, 126 + i * 10]));
+  assert.ok(column.every(c => String(c) === String(plain)), 'no loading rows');
+
+  await app.bandPress('Play Playlist 1');
+  await until(async () => (await app.tree()).name === 'Aux', 'the flyout to go back to the playlists');
+  await app.press('Search');
+  assert.equal((await app.waitFor(ID.searchBox)).value ?? '', '');
 });

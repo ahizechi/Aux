@@ -8,11 +8,14 @@ mod access;
 mod auth;
 mod band;
 mod engine;
+mod field;
 mod gfx;
+mod glass;
 mod http;
 mod install;
 mod json;
 mod keys;
+mod look;
 mod panel;
 #[cfg(debug_assertions)]
 mod preview;
@@ -23,24 +26,26 @@ mod updating;
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::{ID2D1HwndRenderTarget, ID2D1RenderTarget};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use gfx::{Gfx, Paint, Theme};
+use gfx::{Gfx, Paint, Surface, Theme};
 use json::Value;
-use panel::{Act, Playlist, Status, Track, Tracks, Ui, View};
+use panel::{Act, Found, Playlist, Status, Track, Tracks, Ui, View};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_ENGINE: u32 = WM_APP + 2;
@@ -54,6 +59,10 @@ pub const WM_BUTTONS: u32 = WM_APP + 6;
 const WM_QUIT_APP: u32 = WM_APP + 7;
 /// An update check finished (main window).
 const WM_UPDATED: u32 = WM_APP + 8;
+/// To the flyout, debug builds only: the colour it draws at a pixel (x and y in lParam), after
+/// drawing afresh when wParam is 1.
+#[cfg(debug_assertions)]
+const WM_COLOUR: u32 = WM_APP + 11;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -72,6 +81,14 @@ const T_RELAYOUT: usize = 7;
 const T_WATCH: usize = 8;
 /// Sends one jump for a burst of skips, once the presses stop.
 const T_SKIP: usize = 9;
+/// Searches once the typing pauses.
+const T_SEARCH: usize = 10;
+/// Blinks the search box's caret.
+const T_CARET: usize = 11;
+
+/// How long typing pauses before Aux searches, and the fewest characters it does that for.
+const SEARCH_PAUSE: u32 = 350;
+const SEARCH_MIN: usize = 2;
 
 /// How long a change shown ahead of Spotify outlasts Spotify's states that disagree with it.
 const AHEAD_FOR: Duration = Duration::from_secs(3);
@@ -106,12 +123,24 @@ impl Ahead {
     }
 }
 
+/// What the flyout is drawn on.
+enum Canvas {
+    Window(ID2D1HwndRenderTarget),
+    /// Made of glass: a window with its own shape, whose pixels each have their own opacity.
+    Glass(Surface),
+}
+
 struct App {
     main: HWND,
     panel: HWND,
     host: HWND,
     gfx: Gfx,
-    rt: Option<ID2D1HwndRenderTarget>,
+    canvas: Option<Canvas>,
+    /// The flyout's window is set up for glass.
+    glass: bool,
+    /// The glass flyout's shadow: a window of its own under the flyout, which clicks pass through, and
+    /// what it shows.
+    shadow: Option<(HWND, Option<Surface>)>,
     theme: Theme,
     taskbar_light: bool,
     ui: Ui,
@@ -152,6 +181,8 @@ struct App {
     band: Option<band::Band>,
     /// A screen reader has asked for the flyout, so changes are announced to it.
     access_used: bool,
+    /// Where Windows was last told the search box's caret is, in the flyout's pixels.
+    caret: Option<POINT>,
     /// What screen readers were last told.
     access: access::Announcements,
     update: updating::State,
@@ -204,7 +235,8 @@ fn apply_theme(app: &mut App) {
     let glyph = light != app.taskbar_light;
     app.theme = t;
     app.taskbar_light = light;
-    apply_dwm(app.panel, &app.theme);
+    app.ui.frosted = !store::transparency_on();
+    apply_dwm(app.panel, &app.theme, app.glass);
     if glyph && app.tray {
         update_tray(app, false, true);
     }
@@ -212,14 +244,15 @@ fn apply_theme(app: &mut App) {
     sync_band(app);
 }
 
-fn apply_dwm(hwnd: HWND, t: &Theme) {
+/// The corners and edge Windows gives the flyout; glass has its own.
+fn apply_dwm(hwnd: HWND, t: &Theme, glass: bool) {
     unsafe {
-        let corner: u32 = 2; // DWMWCP_ROUND
+        let corner: u32 = if glass { 1 } else { 2 }; // DWMWCP_DONOTROUND, DWMWCP_ROUND
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(33), &corner as *const _ as _, 4);
         let dark: u32 = t.dark as u32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dark as *const _ as _, 4);
         let c = t.edge.0;
-        let colorref: u32 = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+        let colorref: u32 = if glass { 0xFFFF_FFFE } else { ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF) }; // DWMWA_COLOR_NONE
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(34), &colorref as *const _ as _, 4);
     }
 }
@@ -376,11 +409,33 @@ fn place_panel(app: &mut App) {
         app.ui.viewport = (r.bottom - r.top) as f32 / layout_scale;
         app.ui.scale = layout_scale;
         app.ui.scroll_by(0.0);
-        let _ = SetWindowPos(app.panel, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_SHOWWINDOW);
+        app.fading = animations_on();
+        app.shown_at = Instant::now();
+        app.ui.glow = 0.0;
+        app.ui.sheet = look_behind(app, r, layout_scale);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if app.ui.sheet.is_some() {
+            // Drawn before it shows, as working out the glass takes a moment. Placed twice: moving to a
+            // screen with another scale, Windows first gives it a size of its own.
+            for _ in 0..2 {
+                let _ = SetWindowPos(app.panel, Some(HWND_TOPMOST), r.left, r.top, w, h, SWP_NOACTIVATE);
+            }
+            draw(app);
+            app.shown_at = Instant::now();
+        }
+        // Drawing drops the sheet if the glass can't be made.
+        if app.ui.sheet.is_some() {
+            let _ = SetWindowPos(app.panel, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        } else {
+            dress(app, false);
+            let _ = SetLayeredWindowAttributes(app.panel, COLORREF(0), if app.fading { 0 } else { 255 }, LWA_ALPHA);
+            let _ = SetWindowPos(app.panel, Some(HWND_TOPMOST), r.left, r.top, w, h, SWP_SHOWWINDOW);
+        }
     }
 }
 
 fn show_panel(app: &mut App) {
+    end_search(app); // it can be asked to show while it is open on the search
     app.ui.view = View::Main;
     app.ui.vol_open = false;
     app.ui.scroll = 0.0;
@@ -399,19 +454,11 @@ fn show_panel(app: &mut App) {
             let _ = GetCursorPos(&mut point);
             point
         });
-        app.fading = animations_on();
-        if app.fading {
-            let _ = SetLayeredWindowAttributes(app.panel, COLORREF(0), 0, LWA_ALPHA);
-        } else {
-            let _ = SetLayeredWindowAttributes(app.panel, COLORREF(0), 255, LWA_ALPHA);
-        }
         place_panel(app);
-        app.shown_at = Instant::now();
-        if app.fading {
-            SetTimer(Some(app.panel), T_FADE, 8, None);
-        }
+        start_fade(app);
         let _ = SetForegroundWindow(app.panel);
         let _ = SetFocus(Some(app.panel));
+        show_shadow(app);
     }
     // Playlists change rarely; check again when the flyout opens after a while.
     if app.ui.signed_in() && app.playlists_at.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
@@ -424,8 +471,11 @@ fn show_panel(app: &mut App) {
 }
 
 fn hide_panel(app: &mut App) {
-    app.rt = None; // release the render target while hidden
+    app.canvas = None; // released while hidden, and the picture of the screen with it
+    app.ui.sheet = None;
     app.ui.drop_bitmaps();
+    hide_shadow(app);
+    end_search(app);
     app.ui.hover = None;
     app.ui.drag = None;
     app.ui.view = View::Main;
@@ -443,21 +493,143 @@ fn hide_panel(app: &mut App) {
     store::set_u32("Volume", (app.ui.volume * 100.0).round() as u32);
 }
 
-/// One step of the opening fade and rise.
-fn fade_step(app: &mut App) {
+/// Sets the opening fade going, if there is one.
+fn start_fade(app: &App) {
+    if app.fading {
+        unsafe {
+            SetTimer(Some(app.panel), T_FADE, 8, None);
+        }
+    }
+}
+
+/// How solid the flyout is just now, and how far from its place, as it opens.
+fn opening(app: &App) -> (u8, i32) {
+    if !app.fading {
+        return (255, 0);
+    }
     let t = (app.shown_at.elapsed().as_secs_f32() / FADE_S).min(1.0);
     let ease = 1.0 - (1.0 - t).powi(3);
     let lift = ((1.0 - ease) * LIFT * app.ui.scale).round() as i32;
-    let r = app.target;
-    let dy = if app.grow_up { lift } else { -lift };
-    unsafe {
-        let _ = SetLayeredWindowAttributes(app.panel, COLORREF(0), (ease * 255.0).round() as u8, LWA_ALPHA);
-        let _ = SetWindowPos(app.panel, None, r.left, r.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if t >= 1.0 {
+    ((ease * 255.0).round() as u8, if app.grow_up { lift } else { -lift })
+}
+
+/// One step of the opening fade and rise.
+fn fade_step(app: &mut App) {
+    let (alpha, dy) = opening(app);
+    if alpha == 255 {
+        app.fading = false;
+        unsafe {
             let _ = KillTimer(Some(app.panel), T_FADE);
-            app.fading = false;
         }
     }
+    let r = app.target;
+    if let Some(Canvas::Glass(s)) = &app.canvas {
+        s.show(app.panel, Some(POINT { x: r.left, y: r.top + dy }), alpha);
+        show_shadow(app);
+    } else {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(app.panel, COLORREF(0), alpha, LWA_ALPHA);
+            let _ = SetWindowPos(app.panel, None, r.left, r.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Sets the flyout's window up for glass, or back. Windows won't take pixels with their own opacity
+/// from a window that was given one for the whole of it, until it stops being layered.
+fn dress(app: &mut App, glass: bool) {
+    if app.glass == glass {
+        return;
+    }
+    app.glass = glass;
+    let layered = WS_EX_LAYERED.0 as isize;
+    unsafe {
+        let style = GetWindowLongPtrW(app.panel, GWL_EXSTYLE);
+        SetWindowLongPtrW(app.panel, GWL_EXSTYLE, style & !layered);
+        SetWindowLongPtrW(app.panel, GWL_EXSTYLE, style | layered);
+        if !glass {
+            let _ = SetLayeredWindowAttributes(app.panel, COLORREF(0), opening(app).0, LWA_ALPHA);
+            hide_shadow(app);
+        }
+    }
+    apply_dwm(app.panel, &app.theme, glass);
+}
+
+/// The glass for a flyout at `r`, if it is to be made of it. A flyout already showing is made clear
+/// first, or it would be in the picture of what is behind it.
+fn look_behind(app: &mut App, r: RECT, scale: f32) -> Option<glass::Sheet> {
+    if !app.ui.flags.glass {
+        return None;
+    }
+    if panel_visible(app) {
+        unsafe {
+            match &app.canvas {
+                Some(Canvas::Glass(s)) => s.show(app.panel, None, 0),
+                _ => _ = SetLayeredWindowAttributes(app.panel, COLORREF(0), 0, LWA_ALPHA),
+            }
+            hide_shadow(app);
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+        }
+    }
+    glass::Sheet::over(r, scale)
+}
+
+/// Glass was turned on or off in Settings, or the flyout changed size: makes the flyout again where it
+/// is, fading in as when it opens.
+fn remake(app: &mut App) {
+    unsafe {
+        let _ = GetWindowRect(app.panel, &mut app.target);
+    }
+    app.ui.sheet = look_behind(app, app.target, panel_scale(app.panel));
+    app.canvas = None;
+    if app.ui.flags.glass {
+        app.fading = animations_on();
+        app.shown_at = Instant::now();
+        draw(app);
+        start_fade(app);
+        fade_step(app);
+    }
+    invalidate(app.panel);
+}
+
+/// The glass flyout's shadow follows it, just beneath it.
+fn show_shadow(app: &App) {
+    let Some((hwnd, Some(s))) = &app.shadow else { return };
+    if !panel_visible(app) {
+        return;
+    }
+    let (alpha, dy) = opening(app);
+    let m = glass::Sheet::around(app.ui.scale);
+    s.show(*hwnd, Some(POINT { x: app.target.left - m, y: app.target.top - m + dy }), alpha);
+    unsafe {
+        let _ = SetWindowPos(*hwnd, Some(app.panel), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+fn hide_shadow(app: &mut App) {
+    if let Some((hwnd, surface)) = &mut app.shadow {
+        *surface = None;
+        unsafe {
+            let _ = ShowWindow(*hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Gives the shadow new pixels, making its window the first time.
+fn change_shadow(app: &mut App, w: i32, h: i32, px: &[[u8; 4]]) {
+    if app.shadow.is_none() {
+        let style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        let made = unsafe { CreateWindowExW(style, HOST_CLASS, w!("Aux shadow"), WS_POPUP, 0, 0, w, h, None, None, Some(app.inst), None) };
+        app.shadow = made.ok().map(|hwnd| (hwnd, None));
+    }
+    let Some((_, surface)) = &mut app.shadow else { return };
+    if surface.as_ref().is_none_or(|s| (s.w, s.h) != (w, h)) {
+        *surface = Surface::new(&app.gfx, w, h);
+    }
+    if let Some(s) = surface {
+        s.fill(px);
+    }
+    show_shadow(app);
 }
 
 /// Keeps the progress ticking only while it can be seen and is moving.
@@ -570,13 +742,14 @@ fn show_playing(app: &mut App, ctx: &str, tr: &Track) {
     app.ahead.touch();
 }
 
-/// Album art is kept only for the song playing now: frees `url` once another song shows (playlist
-/// covers stay).
+/// Album art is kept only for the song playing now: frees `url` once another song shows (covers of
+/// the playlists and the songs found stay).
 fn drop_art(app: &mut App, url: &str) {
     if url.is_empty() || url == app.ui.now.img || app.last.as_ref().is_some_and(|l| l.img == url) {
         return;
     }
-    if !app.ui.playlists.as_ref().is_some_and(|l| l.iter().any(|p| p.img == url)) {
+    let listed = app.ui.playlists.iter().flatten().any(|p| p.img == url) || app.ui.search.found.iter().any(|f| f.img == url);
+    if !listed {
         app.ui.images.remove(url);
     }
 }
@@ -628,6 +801,197 @@ fn neighbour(app: &App, step: isize) -> Option<(String, Track)> {
     Some((pl.uri.clone(), items[at].clone()))
 }
 
+// ---- Searching for songs ----------------------------------------------------------------------
+
+/// Empties the search and forgets what it found: nothing of it outlives its screen.
+fn end_search(app: &mut App) {
+    unsafe {
+        let _ = KillTimer(Some(app.panel), T_SEARCH);
+        let _ = KillTimer(Some(app.panel), T_CARET);
+    }
+    for f in app.ui.search.end() {
+        drop_art(app, &f.img);
+    }
+    app.ui.caret_at = None;
+    tell_caret(app);
+}
+
+/// The text in the search box changed: searches once the typing pauses.
+fn typed(app: &mut App) {
+    let query = app.ui.search.query();
+    unsafe {
+        let _ = KillTimer(Some(app.panel), T_SEARCH);
+        if query == app.ui.search.asked {
+            return;
+        }
+        if query.chars().count() < SEARCH_MIN {
+            for f in app.ui.search.forget() {
+                drop_art(app, &f.img);
+            }
+            app.ui.scroll = 0.0;
+        } else {
+            SetTimer(Some(app.panel), T_SEARCH, SEARCH_PAUSE, None);
+        }
+    }
+}
+
+/// Searches for what is typed, unless that is what was asked for last.
+fn search(app: &mut App) {
+    unsafe {
+        let _ = KillTimer(Some(app.panel), T_SEARCH);
+    }
+    let s = &mut app.ui.search;
+    let query = s.query();
+    if query.is_empty() || (query == s.asked && s.msg.is_none()) {
+        return;
+    }
+    s.number += 1;
+    s.loading = true;
+    s.msg = None;
+    engine::send(format!("{{\"t\":\"search\",\"n\":{},\"q\":{}}}", s.number, js(&query)));
+    s.asked = query;
+    if app.ui.status == Status::Failed && !engine::ready() {
+        app.ui.forget_pending(); // there is no player page to answer
+    }
+    invalidate(app.panel);
+}
+
+/// The caret moved: it shows, and starts its blink again.
+fn caret_moved(app: &mut App) {
+    app.ui.search.caret = true;
+    unsafe {
+        let blink = GetCaretBlinkTime();
+        if blink == u32::MAX || blink == 0 {
+            let _ = KillTimer(Some(app.panel), T_CARET);
+        } else {
+            SetTimer(Some(app.panel), T_CARET, blink, None);
+        }
+    }
+    invalidate(app.panel);
+}
+
+/// Tells Windows where the caret is: input methods open their windows there, and Magnifier follows
+/// it. Windows' own caret stays hidden; the flyout draws one.
+fn tell_caret(app: &mut App) {
+    let s = app.ui.scale;
+    let at = app.ui.caret_at.filter(|_| app.ui.editing()).map(|(x, y)| POINT { x: (x * s).round() as i32, y: (y * s).round() as i32 });
+    if at == app.caret {
+        return;
+    }
+    unsafe {
+        match at {
+            Some(p) => {
+                if app.caret.is_none() {
+                    caret_moved(app);
+                    let _ = CreateCaret(app.panel, None, 1, (18.0 * s) as i32);
+                }
+                let _ = SetCaretPos(p.x, p.y);
+                let context = ImmGetContext(app.panel);
+                if !context.is_invalid() {
+                    let _ = ImmSetCompositionWindow(context, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: p, ..Default::default() });
+                    let _ = ImmReleaseContext(app.panel, context);
+                }
+            }
+            None => {
+                let _ = KillTimer(Some(app.panel), T_CARET);
+                let _ = DestroyCaret();
+            }
+        }
+    }
+    app.caret = at;
+}
+
+/// A key in the search box that moves the caret, deletes or searches. False for the keys that do
+/// what they do everywhere (Tab, Escape, the page keys).
+fn box_key(app: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) -> bool {
+    let line = app.ui.search.line(&app.gfx);
+    let f = &mut app.ui.search.field;
+    let step = |f: &field::Field, back: bool| match &line {
+        _ if ctrl => f.word(back),
+        Some(l) => l.step(f.caret(), back),
+        None => f.caret(),
+    };
+    match key {
+        VK_TAB | VK_ESCAPE | VK_PRIOR | VK_NEXT | VK_F12 => return false,
+        VK_LEFT | VK_RIGHT => {
+            let back = key == VK_LEFT;
+            let selection = f.selection();
+            // Without Shift, an arrow goes to that end of what was selected.
+            let to = match (selection.is_empty() || shift || ctrl, back) {
+                (true, _) => step(f, back),
+                (false, true) => selection.start,
+                (false, false) => selection.end,
+            };
+            f.go(to, shift);
+        }
+        VK_HOME => f.go(0, shift),
+        VK_END => f.go(usize::MAX, shift),
+        VK_DELETE => {
+            let to = step(f, false);
+            f.delete(to);
+            typed(app);
+        }
+        VK_RETURN => search(app),
+        VK_DOWN => app.ui.first_found(),
+        _ => return true,
+    }
+    caret_moved(app);
+    true
+}
+
+/// A character typed in the flyout. Letters go to the search box from anywhere the playlists or the
+/// songs found show, opening it first; Space stays play and pause until the box is in use.
+fn panel_char(app: &mut App, unit: u16) {
+    let text = unit >= 0x20 && unit != 0x7F;
+    if !app.ui.editing() {
+        let searches = app.ui.library() && matches!(app.ui.view, View::Main | View::Search) && !app.ui.vol_open;
+        if !text || unit == 0x20 || !searches {
+            return;
+        }
+        if app.ui.view == View::Main {
+            act(app, Act::Search);
+        }
+        app.ui.focus = Some(Act::SearchBox);
+    }
+    let hwnd = app.panel;
+    let line = app.ui.search.line(&app.gfx);
+    let s = &mut app.ui.search;
+    let high = s.high.take();
+    let f = &mut s.field;
+    match unit {
+        // Ctrl+A, C, V and X, Backspace, and Ctrl+Backspace, as Windows sends them.
+        0x01 => f.select_all(),
+        0x03 => field::copy(hwnd, f.selected()),
+        0x16 => f.insert(&field::paste(hwnd)),
+        0x18 if !f.selection().is_empty() => {
+            field::copy(hwnd, f.selected());
+            f.delete(0);
+        }
+        0x08 => {
+            let to = line.map_or(0, |l| l.step(f.caret(), true));
+            f.delete(to);
+        }
+        0x7F => {
+            let to = f.word(true);
+            f.delete(to);
+        }
+        0xD800..0xDC00 => {
+            s.high = Some(unit);
+            return;
+        }
+        0xDC00..0xE000 => match high {
+            Some(high) => f.insert(&[high, unit]),
+            None => return,
+        },
+        // Not the Space that pressed the button which opened or emptied the box.
+        0x20 if f.is_empty() => return,
+        _ if text => f.insert(&[unit]),
+        _ => return,
+    }
+    typed(app);
+    caret_moved(app);
+}
+
 fn toast(app: &mut App, msg: impl Into<String>) {
     app.ui.toast = Some(msg.into());
     unsafe {
@@ -637,12 +1001,17 @@ fn toast(app: &mut App, msg: impl Into<String>) {
 }
 
 fn paint(app: &mut App) {
+    unsafe {
+        let _ = ValidateRect(Some(app.panel), None);
+    }
+    if panel_visible(app) {
+        draw(app);
+    }
+}
+
+fn draw(app: &mut App) {
     let hwnd = app.panel;
     unsafe {
-        let _ = ValidateRect(Some(hwnd), None);
-        if !panel_visible(app) {
-            return;
-        }
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let (w, h) = ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32);
@@ -651,39 +1020,82 @@ fn paint(app: &mut App) {
         app.ui.allowing &= auth::under_way();
         app.ui.viewport = h as f32 / scale;
         let dpi = scale * 96.0;
-        if app.rt.is_none() {
+        if app.ui.sheet.as_ref().is_some_and(|s| !s.fits(w, h, scale)) {
+            app.ui.sheet = None;
+        }
+        let glass = app.ui.sheet.is_some();
+        let fits = match &app.canvas {
+            Some(Canvas::Glass(s)) => glass && (s.w, s.h) == (w as i32, h as i32),
+            Some(Canvas::Window(_)) => !glass,
+            None => false,
+        };
+        if !fits {
             app.ui.drop_bitmaps();
-            app.rt = app.gfx.target(hwnd, w, h, dpi).ok();
+            app.canvas = if glass {
+                Surface::new(&app.gfx, w as i32, h as i32).map(Canvas::Glass)
+            } else {
+                dress(app, false);
+                app.gfx.target(hwnd, w, h, dpi).ok().map(Canvas::Window)
+            };
         }
-        let Some(rt) = app.rt.clone() else { return };
-        let size = rt.GetPixelSize();
-        if size.width != w || size.height != h {
-            let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
-        }
+        let rt: ID2D1RenderTarget = match &app.canvas {
+            Some(Canvas::Window(rt)) => {
+                let size = rt.GetPixelSize();
+                if size.width != w || size.height != h {
+                    let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
+                }
+                (**rt).clone()
+            }
+            Some(Canvas::Glass(s)) if s.begin() => (*s.rt).clone(),
+            _ => {
+                // Glass can't be drawn: the plain flyout next time.
+                if app.ui.sheet.take().is_some() {
+                    app.canvas = None;
+                    invalidate(hwnd);
+                }
+                return;
+            }
+        };
         rt.SetDpi(dpi, dpi);
         // A glide moves on by the time since the last frame.
         let dt = app.glide_at.elapsed().as_secs_f32().min(0.05);
         app.glide_at = Instant::now();
         let gliding = app.ui.glide_step(dt);
+        // With Windows' animations off, the light under a press changes at once.
+        let changing = app.ui.glow_step(if animations_on() { dt } else { 1.0 });
         if gliding {
             hover_at_cursor(app);
         }
         rt.BeginDraw();
-        rt.Clear(Some(&app.theme.bg.f(1.0)));
+        rt.Clear(Some(&if glass { D2D1_COLOR_F::default() } else { app.theme.bg.f(1.0) }));
         if let Ok(p) = Paint::new(&rt, &app.gfx) {
             app.ui.render(&p, &app.theme, Instant::now());
         }
-        // EndDraw waits for the screen's refresh, so asking again draws the glide's next frame
-        // at the refresh rate.
-        let failed = rt.EndDraw(None, None).is_err();
+        #[cfg(debug_assertions)]
+        preview::keep_frame(&rt);
+        // In a plain window EndDraw waits for the screen's refresh, so asking again draws the glide's
+        // next frame at the refresh rate.
+        let failed = rt.EndDraw(None, None).is_err() || glass && app.ui.sheet.is_none();
         if failed {
-            app.rt = None;
+            app.canvas = None;
+        } else if glass {
+            dress(app, true);
+            if let Some(Canvas::Glass(s)) = &app.canvas {
+                s.show(hwnd, None, opening(app).0);
+            }
+            if let Some((w, h, px)) = app.ui.sheet.as_mut().and_then(|s| s.take_shadow()) {
+                change_shadow(app, w, h, &px);
+            }
+            if gliding || changing {
+                let _ = DwmFlush(); // the wait that EndDraw does for a plain window
+            }
         }
-        if failed || gliding {
+        if failed || gliding || changing {
             invalidate(hwnd);
         }
     }
     flush_images(app);
+    tell_caret(app);
     access::publish(app);
 }
 
@@ -698,6 +1110,26 @@ fn toggle_panel(app: &mut App) {
 }
 
 // ---- The taskbar widget -------------------------------------------------------------------------
+
+fn band_shows(app: &App) -> band::Shown {
+    band::shown(&app.ui.now, app.last.as_ref(), !app.ui.library())
+}
+
+/// A press on one of the widget's controls.
+fn band_act(app: &mut App, hit: band::Hit) {
+    match hit {
+        band::Hit::Toggle => act(app, Act::Toggle),
+        band::Hit::Prev => act(app, Act::Prev),
+        band::Hit::Next => act(app, Act::Next),
+        band::Hit::Resume => resume_last(app),
+        band::Hit::Open => {
+            let r = app.band.as_ref().map(|b| b.screen_rect()).unwrap_or_default();
+            app.anchor_at = Some(POINT { x: (r.left + r.right) / 2, y: r.top });
+            toggle_panel(app);
+        }
+    }
+    sync_band(app);
+}
 
 /// Shows and draws the taskbar widget to match what's playing. It is always there: it is how
 /// the app is opened (the tray icon stands in only while it can't be shown).
@@ -714,7 +1146,7 @@ fn sync_band(app: &mut App) {
             b.relayout();
         }
     }
-    let shown = band::shown(&app.ui.now, app.last.as_ref(), !app.ui.library());
+    let shown = band_shows(app);
     let px = (COVER_DIP * unsafe { GetDpiForSystem() } as f32 / 96.0).ceil() as u32;
     app.ui.request_cover(&shown.img, px);
     let cover = app.ui.images.get(&shown.img).filter(|i| !i.px.is_empty()).map(|i| (i.size, i.px.as_slice()));
@@ -742,6 +1174,9 @@ enum From<'a> {
     Index(usize),
     /// The song with this URI.
     Song(&'a str),
+    /// The song it was on last, or its first song if Spotify refuses that one (it may have left
+    /// the playlist, or never have been in it).
+    Last(&'a str),
     /// The song in this place, with shuffle on. Without one (the playlist's length isn't known)
     /// the page goes on from the first song to a random one.
     Shuffled(Option<usize>),
@@ -766,6 +1201,7 @@ fn play(playlist: &str, from: From) {
     let from = match from {
         From::Index(i) => format!("\"offset\":{i}"),
         From::Song(uri) => format!("\"uri\":{}", js(uri)),
+        From::Last(uri) => format!("\"uri\":{},\"last\":true", js(uri)),
         From::Shuffled(Some(i)) => format!("\"shuffle\":true,\"offset\":{i}"),
         From::Shuffled(None) => "\"shuffle\":true".to_string(),
     };
@@ -776,20 +1212,26 @@ fn play(playlist: &str, from: From) {
 /// on. Before the player is ready it opens the flyout instead, where the state shows.
 fn resume_last(app: &mut App) {
     match &app.last {
-        Some(l) if app.ui.status == Status::Ready => play(&l.uri, if l.track.is_empty() { From::Index(0) } else { From::Song(&l.track) }),
+        Some(l) if app.ui.status == Status::Ready => play(&l.uri, if l.track.is_empty() { From::Index(0) } else { From::Last(&l.track) }),
         _ => show_panel(app),
     }
 }
 
 /// Keeps the last playlist up to date: the one playing (when it is one of the user's), with its
-/// name and cover from the library and the song it is on. Written only when something changed.
+/// name and cover from the library and the song it is on. Spotify still names the playlist while
+/// it plays songs of its own choice after it, so a song known not to be in it isn't kept. Written
+/// only when something changed.
 fn remember_last(app: &mut App) {
     let now = &app.ui.now;
     if !now.active || now.ctx.is_empty() {
         return;
     }
     let Some(pl) = app.ui.playlists.as_ref().and_then(|l| l.iter().find(|p| p.uri == now.ctx)) else { return };
-    let l = store::LastPlayed { uri: pl.uri.clone(), name: pl.name.clone(), img: pl.img.clone(), track: now.uri.clone() };
+    let track = match app.ui.plays_in(pl) {
+        Some(false) => app.last.as_ref().filter(|l| l.uri == pl.uri && l.track != now.uri).map(|l| l.track.clone()).unwrap_or_default(),
+        _ => now.uri.clone(),
+    };
+    let l = store::LastPlayed { uri: pl.uri.clone(), name: pl.name.clone(), img: pl.img.clone(), track };
     if app.last.as_ref() != Some(&l) {
         l.save();
         app.last = Some(l);
@@ -860,18 +1302,9 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         save_band_place(a);
                     }
                     match hit {
-                        Some(band::Hit::Toggle) => act(a, Act::Toggle),
-                        Some(band::Hit::Prev) => act(a, Act::Prev),
-                        Some(band::Hit::Next) => act(a, Act::Next),
-                        Some(band::Hit::Resume) => resume_last(a),
-                        Some(band::Hit::Open) => {
-                            let r = a.band.as_ref().map(|b| b.screen_rect()).unwrap_or_default();
-                            a.anchor_at = Some(POINT { x: (r.left + r.right) / 2, y: r.top });
-                            toggle_panel(a);
-                        }
-                        None => {}
+                        Some(hit) => band_act(a, hit),
+                        None => sync_band(a),
                     }
-                    sync_band(a);
                 });
                 LRESULT(0)
             }
@@ -887,6 +1320,15 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         sync_band(a);
                     }
                 });
+                LRESULT(0)
+            }
+            WM_GETOBJECT if lparam.0 as i32 == OBJID_CLIENT.0 && !band::LOOKING.load(Ordering::SeqCst) => {
+                with(|a| access::object_result(a, hwnd, wparam)).unwrap_or(LRESULT(0))
+            }
+            access::WM_ACCESS_ACTION => {
+                if let Some(hit) = band::Hit::ALL.into_iter().find(|h| h.child_id() == wparam.0 as i32) {
+                    with(|a| band_act(a, hit));
+                }
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == band::T_GLIDE => {
@@ -976,6 +1418,7 @@ fn on_engine(app: &mut App, raw: &str) {
                     app.ui.remembered = false;
                     app.ui.playlists = None;
                     app.ui.tracks.clear();
+                    end_search(app);
                     app.ui.now = panel::Playing::default();
                     app.ui.adding = false;
                     app.playlists_at = None;
@@ -1135,6 +1578,24 @@ fn on_engine(app: &mut App, raw: &str) {
             let readable = v.get("readable").and_then(Value::bool).unwrap_or(false);
             let ask = v.get("ask").and_then(Value::bool).unwrap_or(false);
             app.ui.tracks.insert(id, Tracks { items, readable, loading: false, ask, msg });
+            remember_last(app);
+            invalidate(app.panel);
+        }
+        "found" => {
+            let s = &mut app.ui.search;
+            if v.get("n").and_then(Value::u64) != Some(s.number as u64) || !s.loading {
+                return;
+            }
+            s.loading = false;
+            s.msg = v.get("msg").and_then(Value::str).map(str::to_string);
+            let song = |f: &Value| Found { track: track(f), album: text(f, "album"), img: text(f, "img") };
+            let found = v.get("items").map(|a| a.array()).unwrap_or(&[]).iter().map(song).collect();
+            for f in std::mem::replace(&mut s.found, found) {
+                drop_art(app, &f.img);
+            }
+            app.ui.scroll = 0.0;
+            app.ui.hover = None;
+            app.ui.pressed = None;
             invalidate(app.panel);
         }
         "state" => {
@@ -1164,6 +1625,10 @@ fn on_engine(app: &mut App, raw: &str) {
                 n.uri = text(&v, "uri");
                 n.from = text(&v, "from");
                 n.img = text(&v, "img");
+                if n.img.is_empty() {
+                    // This song has no cover, rather than one on its way.
+                    app.ui.tint = None;
+                }
             } else {
                 n.paused = true;
             }
@@ -1192,7 +1657,8 @@ fn on_engine(app: &mut App, raw: &str) {
         }
         "image" => {
             let key = text(&v, "key");
-            let size = v.get("size").and_then(Value::u64).unwrap_or(0) as u32;
+            // Spotify's script shares the page, so the size is checked before anything is worked out from it.
+            let size = v.get("size").and_then(Value::u64).filter(|s| *s <= panel::COVER_MAX as u64).unwrap_or(0) as u32;
             let px = v.get("px").and_then(Value::str).and_then(update::base64).unwrap_or_default();
             if let Some(img) = app.ui.images.get_mut(&key) {
                 if size > 0 && px.len() == (size * size * 4) as usize {
@@ -1214,6 +1680,7 @@ fn on_engine(app: &mut App, raw: &str) {
         "engineFailed" => {
             app.ui.status = Status::Failed;
             app.ui.status_msg = text(&v, "msg");
+            app.ui.forget_pending();
             invalidate(app.panel);
         }
         "engineCrashed" => {
@@ -1370,8 +1837,22 @@ fn act(app: &mut App, a: Act) {
             app.ui.view = View::Playlist(i);
             load_tracks(app, i);
         }
+        Act::Search => {
+            app.ui.main_scroll = app.ui.scroll;
+            app.ui.scroll = 0.0;
+            app.ui.view = View::Search;
+            app.ui.focus = Some(Act::SearchBox);
+            caret_moved(app);
+        }
+        Act::ClearSearch => {
+            app.ui.search.field = field::Field::default();
+            app.ui.focus = Some(Act::SearchBox);
+            typed(app);
+            caret_moved(app);
+        }
         Act::Back => {
             app.ui.view = View::Main;
+            end_search(app);
             app.ui.scroll = app.ui.main_scroll;
         }
         Act::PlayAll => {
@@ -1407,6 +1888,15 @@ fn act(app: &mut App, a: Act) {
             store::set_u32("Accent", i as u32);
             apply_theme(app);
         }
+        Act::CoverColour => {
+            app.ui.flags.cover_colour = !app.ui.flags.cover_colour;
+            store::set_u32("CoverColour", app.ui.flags.cover_colour as u32);
+        }
+        Act::Glass => {
+            app.ui.flags.glass = !app.ui.flags.glass;
+            store::set_u32("Glass", app.ui.flags.glass as u32);
+            remake(app);
+        }
         Act::BandText => {
             app.ui.flags.band_text = !app.ui.flags.band_text;
             store::set_u32("BandText", app.ui.flags.band_text as u32);
@@ -1441,6 +1931,13 @@ fn act(app: &mut App, a: Act) {
             // Posted: the window's teardown needs the app's state, which is in use here.
             let _ = PostMessageW(Some(app.main), WM_QUIT_APP, WPARAM(0), LPARAM(0));
         },
+        // From its album: the only list a found song is known to be in.
+        Act::Track(j) if app.ui.view == View::Search => {
+            if let Some(f) = app.ui.search.found.get(j).cloned() {
+                play(&f.album, From::Song(&f.track.uri));
+                show_playing(app, &f.album, &f.track);
+            }
+        }
         Act::Track(j) => {
             if let View::Playlist(i) = app.ui.view {
                 if let Some(pl) = app.ui.playlist(i).cloned() {
@@ -1476,13 +1973,19 @@ fn set_volume(app: &mut App, v: f32) {
 /// The flyout's keys. Tab and Shift+Tab move between the controls, Up and Down between the rows
 /// of a list, Enter presses the focused control and Space too (play or pause when nothing is
 /// focused). Left and Right move a focused slider, else go to the previous or next song; Home and
-/// End go to the first and last control; Escape closes the volume pop-up, goes back or hides.
-fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool) {
+/// End go to the first and last control; Escape closes the volume pop-up, empties the search box,
+/// goes back or hides. While the search box has the focus its own keys come first.
+fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) {
+    if a.ui.editing() && !a.ui.vol_open && box_key(a, key, shift, ctrl) {
+        return;
+    }
     match key {
         VK_ESCAPE => {
             if a.ui.vol_open {
                 a.ui.vol_open = false;
                 a.ui.focus = Some(Act::VolumeMenu);
+            } else if a.ui.view == View::Search && !a.ui.search.field.is_empty() {
+                act(a, Act::ClearSearch);
             } else if a.ui.view != View::Main {
                 act(a, Act::Back);
                 a.ui.focus = None;
@@ -1597,9 +2100,9 @@ fn quit_menu() {
 /// SetPreferredAppMode (ordinal 135) and FlushMenuThemes (136), present since Windows 10 1903.
 /// Where they are missing the menu keeps Windows' light look.
 fn menu_theme(dark: bool) {
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     unsafe {
-        let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
         let mode = GetProcAddress(ux, PCSTR(135 as *const u8));
         let flush = GetProcAddress(ux, PCSTR(136 as *const u8));
         if let (Some(mode), Some(flush)) = (mode, flush) {
@@ -1800,6 +2303,14 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 }
                 LRESULT(0)
             }
+            #[cfg(debug_assertions)]
+            WM_COLOUR => {
+                if wparam.0 == 1 {
+                    preview::want_frame();
+                    with(paint);
+                }
+                LRESULT(preview::colour_at(lparam.0 as u32 & 0xFFFF, lparam.0 as u32 >> 16))
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_CLOSE => {
                 if with(hide_panel).is_none() {
@@ -1830,6 +2341,9 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         let _ = TrackMouseEvent(&mut tme);
                         a.tracking_leave = true;
                     }
+                    if a.ui.drag.is_some() || a.ui.pressed.is_some() {
+                        a.ui.touched = (x, y);
+                    }
                     if let Some((d, _)) = a.ui.drag {
                         let v = a.ui.slider_value(d, x);
                         a.ui.drag = Some((d, v));
@@ -1837,6 +2351,12 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                             set_volume(a, v);
                         }
                         invalidate(hwnd);
+                        return;
+                    }
+                    if a.ui.search.selecting {
+                        let to = a.ui.search.at(&a.gfx, x);
+                        a.ui.search.field.go(to, true);
+                        caret_moved(a);
                         return;
                     }
                     if wparam.0 & 1 == 0 {
@@ -1866,8 +2386,13 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let hot = with(|a| a.ui.hover.is_some() || a.ui.drag.is_some()).unwrap_or(false);
-                let cur = LoadCursorW(None, if hot { IDC_HAND } else { IDC_ARROW }).ok();
+                let shape = with(|a| match a.ui.hover {
+                    _ if a.ui.search.selecting => IDC_IBEAM,
+                    Some(Act::SearchBox) => IDC_IBEAM,
+                    None if a.ui.drag.is_none() => IDC_ARROW,
+                    _ => IDC_HAND,
+                });
+                let cur = LoadCursorW(None, shape.unwrap_or(IDC_ARROW)).ok();
                 SetCursor(cur);
                 LRESULT(1)
             }
@@ -1877,6 +2402,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     // The pointer is in use: the focus ring hides (the focus moves to what was
                     // clicked, so Tab goes on from there).
                     a.ui.keyboard = false;
+                    a.ui.touched = (x, y);
                     if let Some(h) = a.ui.hit(x, y) {
                         a.ui.focus = Some(h);
                     }
@@ -1897,6 +2423,13 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                                 set_volume(a, v);
                             }
                         }
+                        Some(Act::SearchBox) => {
+                            let to = a.ui.search.at(&a.gfx, x);
+                            a.ui.search.field.go(to, wparam.0 & 4 != 0); // MK_SHIFT
+                            a.ui.search.selecting = true;
+                            SetCapture(hwnd);
+                            caret_moved(a);
+                        }
                         _ => a.ui.pressed = h,
                     }
                     invalidate(hwnd);
@@ -1910,6 +2443,10 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         finish_drag(a);
                         return;
                     }
+                    if std::mem::take(&mut a.ui.search.selecting) {
+                        let _ = ReleaseCapture();
+                        return;
+                    }
                     let pressed = a.ui.pressed.take();
                     if let Some(hit) = a.ui.hit(x, y).filter(|&h| pressed == Some(h)) {
                         act(a, hit);
@@ -1921,6 +2458,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             }
             WM_CAPTURECHANGED => {
                 with(|a| {
+                    a.ui.search.selecting = false;
                     if a.ui.drag.is_some() {
                         finish_drag(a);
                     }
@@ -1947,7 +2485,12 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             WM_KEYDOWN => {
                 let key = VIRTUAL_KEY(wparam.0 as u16);
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                with(|a| panel_key(a, key, shift));
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                with(|a| panel_key(a, key, shift, ctrl));
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                with(|a| panel_char(a, wparam.0 as u16));
                 LRESULT(0)
             }
             WM_GETOBJECT if lparam.0 as i32 == OBJID_CLIENT.0 => {
@@ -1976,15 +2519,27 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         with(|a| a.ui.toast = None);
                         invalidate(hwnd);
                     }
+                    T_SEARCH => {
+                        with(search);
+                    }
+                    T_CARET => {
+                        with(|a| {
+                            a.ui.search.caret = !a.ui.search.caret;
+                            invalidate(hwnd);
+                        });
+                    }
                     _ => {}
                 }
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                with(|a| a.rt = None);
                 let r = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                invalidate(hwnd);
+                with(|a| {
+                    if panel_visible(a) {
+                        remake(a);
+                    }
+                });
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2197,16 +2752,20 @@ fn main() {
             theme: store::theme(),
             accent: store::get_u32("Accent", 0) as usize % gfx::ACCENTS.len(),
             band_text: store::get_u32("BandText", 1) != 0,
+            cover_colour: store::get_u32("CoverColour", 0) != 0,
+            glass: store::get_u32("Glass", 0) != 0,
         };
         let (theme, light) = read_theme(&flags);
-        apply_dwm(panel, &theme);
+        apply_dwm(panel, &theme, false);
         let volume = store::get_u32("Volume", 60).min(100) as f32 / 100.0;
         let mut app = App {
             main,
             panel,
             host,
             gfx,
-            rt: None,
+            canvas: None,
+            glass: false,
+            shadow: None,
             theme,
             taskbar_light: light,
             last: store::LastPlayed::load(),
@@ -2239,6 +2798,7 @@ fn main() {
             inst,
             band: None,
             access_used: false,
+            caret: None,
             access: access::Announcements::default(),
             update: updating::State::default(),
         };

@@ -83,6 +83,13 @@ export const likedSongs = n => Array.from({ length: n }, (_, j) => ({
   album: { name: 'Various', images: [{ url: 'https://i.scdn.co/image/c7', width: 300, height: 300 }] },
 }));
 
+/// Albums search finds songs on: each name is an album of `songs` songs, "<name> 1" and so on.
+export const albums = (names, songs = 3) => names.map((name, i) => {
+  const uri = `spotify:album:al${i}`, images = [{ url: `https://i.scdn.co/image/c${i + 4}`, width: 300, height: 300 }];
+  return { uri, name, tracks: Array.from({ length: songs }, (_, j) => ({ name: `${name} ${j + 1}`, uri: `spotify:track:al${i}x${j}`,
+    duration_ms: 190_000 + j * 1000, artists: [{ name: `Band ${i + 1}` }], album: { uri, name, images } })) };
+});
+
 /// What a sign-in from before Aux could add songs or list the liked ones allows (0.2.5 and older).
 export const OLD_SCOPE = 'streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative';
 export const SCOPE = OLD_SCOPE + ' playlist-modify-public playlist-modify-private user-library-read';
@@ -95,6 +102,8 @@ export async function startFakeSpotify({ certDir, clientId }) {
     lib: library(),
     /// The user's Liked Songs, which isn't one of their playlists.
     liked: [],
+    /// The rest of Spotify, for search: see albums().
+    albums: [],
     /// How many of the next lists to start lose shuffle, as the real one did now and then (seen 2026-12-26).
     losesShuffle: 0,
     codes: new Map(),
@@ -143,6 +152,8 @@ export async function startFakeSpotify({ certDir, clientId }) {
     playElsewhere(context, song) { Object.assign(s.play, { context, extra: song, pos: 0, at: Date.now(), paused: false }); push(); },
     /// Spotify loses the player for a moment: the SDK says its device is gone.
     dropDevice() { for (const d of s.devices.values()) for (const c of d.streams) c.write('event: not_ready\ndata: {}\n\n'); },
+    /// Spotify's script, which runs in the player page, sends the app this message itself.
+    sendAsPage(message) { for (const d of s.devices.values()) for (const c of d.streams) c.write(`event: page\ndata: ${JSON.stringify(message)}\n\n`); },
     /// A refresh token issued to the app now counts as revoked.
     revokeAll() { s.refresh.clear(); s.access.clear(); },
     /// A refresh token for the test to put in Credential Manager, as if signed in before.
@@ -156,9 +167,9 @@ export async function startFakeSpotify({ certDir, clientId }) {
     },
   };
 
-  const songsOf = list => list === 'liked' ? s.liked : s.lib.tracks[list];
+  const songsOf = list => list === 'liked' ? s.liked : s.lib.tracks[list] ?? s.albums.find(a => a.uri === list)?.tracks;
   const likedUri = () => `spotify:user:${s.user.id}:collection`;
-  const contextOf = list => list === 'liked' ? likedUri() : 'spotify:playlist:' + list;
+  const contextOf = list => list === 'liked' ? likedUri() : list.startsWith('spotify:') ? list : 'spotify:playlist:' + list;
 
   function position() {
     const p = s.play;
@@ -233,7 +244,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
     const url = new URL(req.url, 'https://' + req.headers.host);
     const host = (req.headers.host || '').split(':')[0];
     const q = Object.fromEntries(url.searchParams);
-    s.requests.push({ method: req.method, host, path: url.pathname, query: q, body, at: Date.now() });
+    s.requests.push({ method: req.method, host, path: url.pathname, query: q, body, headers: req.headers, at: Date.now() });
 
     if (req.method === 'OPTIONS') {
       return send(res, 204, '', { 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Max-Age': '600' });
@@ -352,6 +363,13 @@ export async function startFakeSpotify({ certDir, clientId }) {
       }
       list.total = s.lib.tracks[list.id].length; list.version++;
       return send(res, 201, { snapshot_id: `${list.id}-v${list.version}` });
+    }
+    if (req.method === 'GET' && p === 'search') {
+      // Development Mode apps get at most 10 (seen 2026-12-26).
+      if (!q.q || q.type !== 'track' || limit > 10) return apiError(res, 400, 'Invalid search');
+      const words = q.q.toLowerCase();
+      const found = s.albums.flatMap(a => a.tracks).filter(t => (t.name + ' ' + t.artists[0].name).toLowerCase().includes(words));
+      return send(res, 200, { tracks: page(found, offset, limit, 'search') });
     }
     if (req.method === 'PUT' && p === 'me/player/play') {
       if (!deviceOk(q.device_id)) return apiError(res, 404, 'Device not found');

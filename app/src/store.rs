@@ -203,6 +203,11 @@ pub fn taskbar_light() -> bool {
     system_u32(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme").unwrap_or(0) != 0
 }
 
+/// Whether Windows' transparency effects are on (Settings, Accessibility, Visual effects).
+pub fn transparency_on() -> bool {
+    system_u32(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency").unwrap_or(1) != 0
+}
+
 /// The theme chosen in Settings: 0 as Windows' taskbar, 1 light, 2 dark.
 pub fn theme() -> u8 {
     get_u32("Theme", 0).min(2) as u8

@@ -1,8 +1,9 @@
-// e2e: runs the test files (see lib/app.mjs). `npm test` runs three groups at the same time, each
+// e2e: runs the test files (see lib/app.mjs). `npm test` runs four groups at the same time, each
 // as its own Aux profile on its own hidden desktop: the updater's tests, which mostly wait for
 // Aux's background update check (30 s after start); those that sign in through the browser, which
-// share port 8989 and so stay together; and all the others. In a group the files run one at a time.
-// The first two groups' output is printed at the end. With file names, runs just those files.
+// share port 8989 and so stay together; the search's, which mostly wait for the typing to pause;
+// and all the others. In a group the files run one at a time. The first three groups' output is
+// printed at the end. With file names, runs just those files.
 import { spawn } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -15,6 +16,7 @@ const NODE_ARGS = ['--test', '--test-concurrency=1', '--test-timeout=240000'];
 const GROUPS = [
   { name: 'updater', profile: 'e2eupdate', files: ['update.test.mjs'] },
   { name: 'browser sign-in', profile: 'e2ebrowser', files: ['add-song.test.mjs', 'liked-songs.test.mjs', 'sign-in.test.mjs'] },
+  { name: 'search', profile: 'e2esearch', files: ['search.test.mjs'] },
 ];
 
 /// Runs `node --test` on `files`; resolves to its exit code and, when `quiet`, its output.

@@ -15,14 +15,20 @@ test('settings are saved, survive a restart, and Startup starts this copy', asyn
   await app.press('Settings');
   assert.equal(await checked(app, 'System theme'), true, 'follows Windows by default');
   const songTitle = await checked(app, 'Song title');
+  assert.equal(await checked(app, 'Cover colour'), false, 'off until asked for');
+  assert.equal(await checked(app, 'Glass'), false, 'off until asked for');
 
   await app.press('Dark theme');
   await app.press('Teal accent');
+  await app.press('Cover colour');
+  await app.press('Glass');
   await app.press('Song title');
   await app.press('Media keys');
   await app.press('Startup');
   await saved('Theme', 2);
   await saved('Accent', 2);
+  await saved('CoverColour', 1);
+  await saved('Glass', 1);
   await saved('BandText', songTitle ? 0 : 1);
   await saved('MediaKeys', 1);
   await saved(RUN_NAME, `"${EXE}"`, RUN_KEY);
@@ -32,6 +38,8 @@ test('settings are saved, survive a restart, and Startup starts this copy', asyn
   assert.equal(await checked(app, 'Dark theme'), true);
   assert.equal(await checked(app, 'System theme'), false);
   assert.equal(await checked(app, 'Teal accent'), true);
+  assert.equal(await checked(app, 'Cover colour'), true);
+  assert.equal(await checked(app, 'Glass'), true);
   assert.equal(await checked(app, 'Song title'), !songTitle);
   assert.equal(await checked(app, 'Media keys'), true);
   assert.equal(await checked(app, 'Startup'), true);

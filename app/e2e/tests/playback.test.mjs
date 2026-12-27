@@ -244,3 +244,72 @@ test('shuffle and repeat pressed together both stay, and neither flicks back on 
   assert.deepEqual({ shuffle: play().shuffle, repeat: play().repeat }, { shuffle: true, repeat: 'track' });
   assert.deepEqual([...seen], ['on, Song']);
 });
+
+test('play-again keeps to the playlist’s own songs when Spotify has gone on to others', async () => {
+  t.fake.state.after = [{ name: 'Extra', uri: 'spotify:track:extra1', duration_ms: 180_000, artists: [{ name: 'Someone New' }], album: { name: 'Elsewhere', images: [] } }];
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press('Song 1.5 by Artist 5');
+  await until(() => regValue('LastTrack') === 'spotify:track:t0x4', 'the last song to be remembered');
+  await app.press(ID.next);
+  await app.waitFor(ID.addSong);
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal(regValue('LastTrack'), 'spotify:track:t0x4', 'a song that isn’t in the playlist isn’t remembered');
+});
+
+test('play-again starts the playlist from its first song when Spotify refuses the remembered one', async () => {
+  const app = await signedInWithDevice({ LastPlaylist: 'spotify:playlist:pl0000', LastName: 'Playlist 1', LastTrack: 'spotify:track:gone' });
+  await app.waitStatus(null);
+  t.fake.fail('PUT', '/v1/me/player/play', 400);
+  await app.mediaKey(VK.playPause);
+  await waitPlayback(p => p.list === 'pl0000' && p.index === 0 && !p.paused, 'the playlist to play');
+  assert.equal((await app.tree()).status, null, 'nothing is reported');
+});
+
+test('play-again keeps its song when Spotify itself is failing', async () => {
+  const app = await signedInWithDevice({ LastPlaylist: 'spotify:playlist:pl0000', LastName: 'Playlist 1', LastTrack: 'spotify:track:t0x3' });
+  await app.waitStatus(null);
+  t.fake.fail('PUT', '/v1/me/player/play', 503);
+  await app.mediaKey(VK.playPause);
+  await app.waitStatus('Couldn’t start playback (HTTP 503).');
+  assert.equal(t.fake.find('PUT', '/v1/me/player/play').length, 1, 'it isn’t started from the first song instead');
+  await app.mediaKey(VK.playPause);
+  await waitPlayback(p => p.list === 'pl0000' && p.index === 3 && !p.paused, 'the song to play');
+});
+
+test('the player signs in again when Spotify turns its sign-in down, even if renewing it fails at first', async () => {
+  t.fake.fail('POST', '/e2e/register', 200, { body: { error: 'authentication' } });
+  const app = await t.start({ signedIn: true });
+  await app.waitFor('Playlist 1, 5 songs');
+  await until(() => t.fake.find('POST', '/e2e/register').length, 'the refused attempt');
+  t.fake.fail('POST', '/api/token', 503);
+  await app.waitStatus('Connecting');
+  await until(() => t.fake.device, 'the player to register its device with Spotify', { timeout: 20_000 });
+  await app.waitStatus(null);
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+});
+
+test('a player Spotify keeps turning down says so and can be tried again', async () => {
+  t.fake.fail('POST', '/e2e/register', 200, { body: { error: 'authentication' }, times: 4 });
+  const app = await t.start({ signedIn: true });
+  await app.waitStatus('Spotify won’t let the player sign in.', { timeout: 30_000 });
+  await app.press('Try again');
+  await until(() => t.fake.device, 'the player to register its device with Spotify', { timeout: 20_000 });
+  await app.waitStatus(null);
+});
+
+test('a cover message whose size and picture don’t match is refused, and Aux carries on', async () => {
+  // Spotify's script runs in the player page, so what the page sends can't be trusted. A picture this
+  // wide has more bytes than a 32-bit number counts, which once passed for none.
+  const app = await t.start({ signedIn: true });
+  await until(() => t.fake.device, 'the player to register');
+  await app.waitFor('Playlist 1, 5 songs');
+  const key = 'https://i.scdn.co/image/c0';
+  await until(() => t.fake.find('GET', new URL(key).pathname).length, 'the cover to be asked for');
+  for (const [size, px] of [[32768, ''], [65536, ''], [32769, Buffer.alloc(262148).toString('base64')]]) t.fake.sendAsPage({ t: 'image', key, size, px });
+  await app.press('Playlist 1, 5 songs');
+  await app.press('Song 1.1 by Artist 1');
+  await app.waitFor('Song 1.1 by Artist 1, playing');
+});

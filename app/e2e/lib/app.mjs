@@ -27,11 +27,11 @@ export const CLIENT_ID = '0123456789abcdef0123456789abcdef';
 /// The flyout's fixed control ids (panel.rs, Act::child_id), for controls that share a name:
 /// the player's Play and a playlist's Play, the volume button and its slider.
 export const ID = { toggle: 4, prev: 5, next: 6, shuffle: 7, repeat: 8, seek: 9, volume: 10, mute: 11, volumeMenu: 12,
-  back: 13, playAll: 14, shuffleAll: 15, settings: 16, bandText: 17, startup: 18, mediaKeys: 19, signOut: 20,
-  checkUpdates: 21, addSong: 23 };
+  back: 13, playAll: 14, shuffleAll: 15, settings: 16, coverColour: 25, glass: 26, bandText: 17, startup: 18, mediaKeys: 19, signOut: 20,
+  checkUpdates: 21, addSong: 23, search: 27, searchBox: 28, clearSearch: 29 };
 
 // MSAA roles and states the tests read.
-export const ROLE = { button: 43, check: 44, radio: 45, slider: 51 };
+export const ROLE = { button: 43, check: 44, radio: 45, slider: 51, text: 42 };
 export const STATE_CHECKED = 0x10;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -58,6 +58,8 @@ export class Driver {
     d.procs = new Map();
     d.early = new Map(); // what a copy said before its launch was answered
     createInterface({ input: d.proc.stdout }).on('line', l => d.receive(l));
+    // A driver that ends (it didn't compile, say) answers whatever is still being asked.
+    d.proc.on('exit', code => { for (const r of d.waiting.splice(0)) r(JSON.stringify({ error: `the driver ended (${code})` })); });
     const first = await new Promise(r => d.waiting.push(r));
     if (!JSON.parse(first).ready) throw new Error('driver did not start: ' + first);
     return d;
@@ -193,9 +195,18 @@ export class App {
   key(vk) { return this.driver.cmd('key ' + vk); }
   /// The app's side of a media key (VK.playPause, say): what the keyboard hook posts to it.
   mediaKey(vk) { return this.driver.cmd('mediakey ' + vk); }
+  /// Types `text` as the keyboard would, one UTF-16 unit at a time. (CTRL has what Ctrl with a key types.)
+  type(text) { return this.driver.cmd('type ' + Array.from({ length: text.length }, (_, i) => text.charCodeAt(i).toString(16)).join(' ')); }
+  /// Presses the mouse on the flyout at the first point, moves it over the others and lets go ([x, y] in layout units).
+  mouse(...points) { return this.driver.cmd('mouse ' + points.map(p => p.join(',')).join(' ')); }
   focus(id) { return this.driver.cmd('focus ' + id); }
   wheel(notches) { return this.driver.cmd('wheel ' + notches); }
   hide() { return this.driver.cmd('hide'); }
+  showAgain() { return this.driver.cmd('show again'); }
+  /// The glass flyout's shadow (see driver.ps1).
+  shadow() { return this.driver.cmd('shadow'); }
+  /// The flyout's colours at these points ([x, y] in layout units), each as [r, g, b].
+  async pixels(...points) { return (await this.driver.cmd('pixels ' + points.map(p => p.join(',')).join(' '))).pixels; }
 
   /// Quits the way the Quit button does and waits for the process; kills it (this test's own
   /// process, by PID) only if it does not exit.
@@ -214,6 +225,12 @@ export class App {
 
   /// Where the widget is: { found, inTaskbar, visible, left, right, top, hits } (see driver.ps1).
   band() { return this.driver.cmd('band ' + this.pid); }
+  /// Its controls as a screen reader finds them (as in tree()), and pressing one by name.
+  async bandControls() { return (await this.driver.cmd('bandtree ' + this.pid)).controls; }
+  async bandPress(name) {
+    const c = await until(async () => (await this.bandControls()).find(c => c.name === name), `the widget's ${name}`);
+    await this.driver.cmd(`bandpress ${this.pid} ${c.id}`);
+  }
   /// Waits until the widget is shown in the taskbar, and returns where.
   placed(opts) { return until(async () => { const b = await this.band(); return b.inTaskbar && b.visible && b; }, 'the widget to show in the taskbar', opts); }
   drag(dx) { return this.driver.cmd(`drag ${this.pid} ${dx}`); }
@@ -226,4 +243,5 @@ export class App {
   clickBand(at) { return this.driver.cmd(`click ${this.pid} ${at}`); }
 }
 
-export const VK = { tab: 9, enter: 13, escape: 27, end: 35, home: 36, left: 37, up: 38, right: 39, down: 40, playPause: 0xB3 };
+export const CTRL = { a: '\x01', backspace: '\x7f' };
+export const VK = { tab: 9, enter: 13, escape: 27, end: 35, home: 36, left: 37, up: 38, right: 39, down: 40, delete: 46, playPause: 0xB3 };
