@@ -1,20 +1,26 @@
 # Aux
 
-**Your Spotify playlists, right on the Windows taskbar.**
+**Your Spotify playlists, liked songs and search, right on the Windows taskbar.**
 
 [![Downloads](https://raw.githubusercontent.com/ahizechi/Aux/badges/downloads.svg)](https://github.com/ahizechi/Aux/releases)
 
 Aux plays your Spotify playlists from a small player on the taskbar, so you don't need the Spotify app open. Pick a
-playlist, then play, pause, skip, seek, shuffle and repeat from the taskbar or the panel above it. It uses
-Spotify's own web player, so it plays what your Premium account plays.
+playlist or search for a song, then play, pause, skip, seek, shuffle and repeat from the taskbar or the panel above it.
+It uses Spotify's own web player, so it plays what your Premium account plays.
 
 https://github.com/user-attachments/assets/764023ea-187c-4096-8c30-8e4a0e2446d8
 
 <p>
-  <img src="docs/images/flyout.png" height="300" alt="The Aux panel: a list of playlists with their covers and song counts, the one playing marked with a small bars icon, and below it the current song with its cover, a plus to add it to the playlist, a progress bar, and shuffle, previous, play, next and repeat buttons">
-  <img src="docs/images/songs.png" height="300" alt="A playlist opened in Aux: its songs listed by title, artist and length, with play and shuffle icons at the top">
-  <img src="docs/images/settings.png" height="300" alt="Aux settings: theme, accent colour, tick boxes for Song title, Startup and Media keys, Sign out, a note that Aux is up to date, and Quit">
+  <img src="docs/images/flyout.png" height="265" alt="The Aux panel: Liked Songs and the playlists with their covers and song counts, and below them the current song with its cover, a progress bar, and shuffle, previous, pause, next and repeat buttons">
+  <img src="docs/images/search.png" height="265" alt="Search in Aux: the box says nemzzz cold, with the songs found listed below by cover, title, artist and length, the first one playing">
+  <img src="docs/images/songs.png" height="265" alt="A playlist opened in Aux: its songs listed by title, artist and length, the first one playing, with play and shuffle icons at the top">
+  <img src="docs/images/settings.png" height="265" alt="Aux settings: theme, accent colour, tick boxes for Cover colour, Glass, Song title, Startup and Media keys, Sign out, the version, and Quit">
 </p>
+<p>
+  <img src="docs/images/cover-colour.png" height="300" alt="Cover colour: the panel in dark red, taken from the cover of the song playing">
+  <img src="docs/images/glass.png" height="300" alt="Glass, with Cover colour on: the panel as see-through glass over a sunset picture, with the colours behind it blurred">
+</p>
+<p>Search, Cover colour and Glass arrive with the next release.</p>
 <p>
   <img src="docs/images/widget.png" height="47" alt="The Aux player on the taskbar: the song's cover, title and artist with a progress line, and previous, play and next buttons">
 </p>
@@ -65,6 +71,9 @@ was written), and each of them needs Premium. Or they can make their own app the
 - **Play a playlist:** click it to open it, then click the play or shuffle icon at the top, or click a song.
   Spotify only lists the songs of playlists you made yourself; you can still play or shuffle any other playlist.
   The bars icon marks the playlist playing, and the back arrow takes you to your playlists.
+- **Search:** click the magnifying glass at the top of the panel, or just start typing, to find a song that isn't in
+  your library. Aux shows up to 10 songs from all of Spotify, and the one you pick plays from its album, which carries
+  on after it. Search finds songs only.
 - **Control playback:** the buttons along the bottom are shuffle, previous, play or pause, next and repeat. Click or
   drag the progress bar to jump, and click the speaker for the volume.
 - **Liked Songs:** they come first in the list, and play and shuffle like a playlist. If you signed in before Aux had
@@ -76,14 +85,16 @@ was written), and each of them needs Premium. Or they can make their own app the
   play button starts the playlist you played last. Drag the player to move it along the taskbar.
 - **Keyboard:** your keyboard's media keys work while Aux is signed in. In the panel, **Tab** moves between
   controls, **Enter** or **Space** presses one, the arrow keys move through lists and adjust the progress bar and
-  volume, and **Esc** goes back or closes the panel. Screen readers can read the panel.
+  volume, and **Esc** goes back or closes the panel. Screen readers can read the panel and the player on the taskbar.
 - **Settings** (the sliders button at the top): choose a light or dark look and a colour, then tick or untick:
+  - **Cover colour:** the panel takes its colours from the cover of the song playing, in place of the colour you chose.
+  - **Glass:** the whole panel is a sheet of glass, with your desktop showing softly through it. To do this Aux takes a
+    picture of the screen behind the panel as it opens. It is only ever in memory, and is gone when the panel closes.
   - **Song title:** show the song's title and artist on the taskbar. Untick it for just the cover and buttons.
   - **Startup:** start Aux with Windows.
   - **Media keys:** let Aux take the keyboard's play, pause, next and previous keys.
 
-Aux has no search: it plays your liked songs and the playlists in your library. Make or arrange playlists in Spotify on your phone or the
-web, and they show up in Aux.
+Make or arrange playlists in Spotify on your phone or the web, and they show up in Aux.
 
 ## Updates
 
@@ -98,6 +109,8 @@ you.
 - Your Spotify sign-in is kept by Windows in Credential Manager on your PC.
 - Music plays through Spotify's own web player inside Aux, the same player as on open.spotify.com. Aux never sees
   or saves the audio.
+- What you type in the search goes to Spotify, a moment after you stop typing. Aux forgets it, and the songs it found,
+  when you leave the search or close the panel. Only album covers may stay in the web player's cache for a while.
 - Your Client ID, volume and settings are kept in the Windows registry on your PC.
 
 ## Uninstall
@@ -111,7 +124,7 @@ you.
    remove `Aux/SpotifyRefreshToken`.
 5. To remove its settings: press **Win + R**, type `regedit`, press Enter, go to `HKEY_CURRENT_USER\Software\Aux` and
    delete that key.
-5. If you won't use it again, delete your app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
+6. If you won't use it again, delete your app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
 
 ## Questions and problems
 
