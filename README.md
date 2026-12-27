@@ -115,6 +115,8 @@ you.
 - What you type in the search goes to Spotify, a moment after you stop typing. Aux forgets it, and the songs it found,
   when you leave the search or close the panel. Only album covers may stay in the web player's cache for a while.
 - Your Client ID, volume and settings are kept in the Windows registry on your PC.
+- When Spotify can't play a song, Aux notes when, which song, and any request that was refused in `playback.log` in
+  `%LOCALAPPDATA%\AuxPlayer`. Aux doesn't send it anywhere, and signing out deletes it.
 
 ## Uninstall
 
@@ -146,6 +148,14 @@ Click **Sign in** in Aux again to start over. Check that the redirect URI in you
 
 The Client ID doesn't match your app, or you signed in with a Spotify account that isn't the app's owner or listed
 under **User Management**.
+
+### It says Spotify couldn't play a song
+
+Spotify's own player reported the error, and usually goes on to the next song by itself. Try the same song at
+[open.spotify.com](https://open.spotify.com) in Microsoft Edge. If it fails there too, the cause is Spotify, your
+connection or your PC rather than Aux. If it plays there, [report it](https://github.com/ahizechi/Aux/issues) with the
+last lines of `playback.log`: press **Win + R** and paste `%LOCALAPPDATA%\AuxPlayer` to find it. The lines name the songs
+that failed.
 
 Something else not working? [Report it here](https://github.com/ahizechi/Aux/issues). If you've found a
 security problem, please follow [SECURITY.md](SECURITY.md) instead of posting it publicly.
