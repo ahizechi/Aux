@@ -4,6 +4,13 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+### Added
+
+- Keyboard shortcuts of your own for play or pause, next, previous and the volume, which work in any program while Aux is
+  signed in. None is set until you pick one: open **Settings**, then **Shortcuts**.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added
