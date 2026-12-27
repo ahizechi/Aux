@@ -56,6 +56,10 @@ one display. The updater's tests run a copy as the installed one and update it f
 release signed by a key made for the test. The fake Spotify can also carry on with songs of its own after a playlist
 ends, for the tests of the player's plus button.
 
+The tests of the keyboard shortcuts register real Windows hot keys, which other programs may then not use for that
+moment, so they only use Ctrl+Alt+Shift with F13 to F24. The driver sends Aux the message Windows sends when one is
+pressed; it presses no keys.
+
 ```powershell
 cd app
 cargo build
@@ -65,10 +69,11 @@ npm test
 ```
 
 They need Node 22 or later, OpenSSL (Git for Windows has it) and Playwright's Chromium build 1243, which
-`npx playwright-core install chromium` downloads if it is missing. A run takes about a minute and a half: `run.mjs` runs four groups at the
-same time, each as its own test profile: the updater's tests, which mostly wait for the first background check (30 s
-after start), those that sign in through the browser, the search's, and the others. `npm test -- tests/widget.test.mjs` runs just the files named. Set `AUX_E2E_VERBOSE=1` to see the app's log, and
-`AUX_E2E_EXE` to run the tests on another build of Aux.
+`npx playwright-core install chromium` downloads if it is missing. A run takes about a minute and a half: `run.mjs`
+runs five groups at the same time, each as its own test profile: the updater's tests, which mostly wait for the first
+background check (30 s after start), those that sign in through the browser, the search's, the keyboard shortcuts',
+and the others. `npm test -- tests/widget.test.mjs` runs just the files named. Set `AUX_E2E_VERBOSE=1` to see the
+app's log, and `AUX_E2E_EXE` to run the tests on another build of Aux.
 
 They don't cover the clipboard and input methods (Chinese or Japanese typing, say) in the search box, the media keys (Windows sends key presses only to the desktop on screen) or how Explorer's real
 taskbar and the real Spotify behave: the taskbar and Spotify are stand-ins.

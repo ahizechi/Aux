@@ -85,7 +85,8 @@ was written), and each of them needs Premium. Or they can make their own app the
   play button starts the playlist you played last. Drag the player to move it along the taskbar, or onto another
   display's taskbar. For that, turn on **Show my taskbar on all displays** in Windows' Settings, under Personalisation,
   Taskbar, Taskbar behaviours. If that display is unplugged, the player waits on the main taskbar.
-- **Keyboard:** your keyboard's media keys work while Aux is signed in. In the panel, **Tab** moves between
+- **Keyboard:** your keyboard's media keys work while Aux is signed in. You can also pick keys of your own for play or
+  pause, next, previous and the volume, in **Settings**, **Shortcuts**. In the panel, **Tab** moves between
   controls, **Enter** or **Space** presses one, the arrow keys move through lists and adjust the progress bar and
   volume, and **Esc** goes back or closes the panel. Screen readers can read the panel and the player on the taskbar.
 - **Settings** (the sliders button at the top): choose a light or dark look and a colour, then tick or untick:
