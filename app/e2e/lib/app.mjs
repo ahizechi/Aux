@@ -20,6 +20,8 @@ export const PROFILE = process.env.AUX_E2E_PROFILE || 'e2e';
 if (!/^[A-Za-z0-9]+$/.test(PROFILE)) throw new Error(`AUX_E2E_PROFILE must be letters and digits, not "${PROFILE}"`);
 export const REG_KEY = `HKCU\\Software\\Aux-${PROFILE}`;
 export const CREDENTIAL = `Aux/SpotifyRefreshToken-${PROFILE}`;
+/// The songs that couldn't play, in the profile's data folder.
+export const PLAYBACK_LOG = join(process.env.LOCALAPPDATA, `AuxPlayer-${PROFILE}`, 'playback.log');
 export const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 export const RUN_NAME = `Aux-${PROFILE}`;
 export const CLIENT_ID = '0123456789abcdef0123456789abcdef';
@@ -251,4 +253,4 @@ export class App {
 
 export const MOD = { alt: 1, ctrl: 2, shift: 4, win: 8 };
 export const CTRL = { a: '\x01', backspace: '\x7f' };
-export const VK = { tab: 9, enter: 13, escape: 27, end: 35, home: 36, left: 37, up: 38, right: 39, down: 40, delete: 46, playPause: 0xB3 };
+export const VK = { tab: 9, enter: 13, escape: 27, end: 35, home: 36, left: 37, up: 38, right: 39, down: 40, space: 32, delete: 46, next: 0xB0, playPause: 0xB3 };

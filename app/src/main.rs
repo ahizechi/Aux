@@ -125,6 +125,13 @@ impl Ahead {
     }
 }
 
+/// A song of a playlist and its place there.
+struct Jump {
+    ctx: String,
+    at: usize,
+    track: Track,
+}
+
 /// What the flyout is drawn on.
 enum Canvas {
     Window(ID2D1HwndRenderTarget),
@@ -168,8 +175,8 @@ struct App {
     glide_at: Instant,
     /// When the last skip (next or previous) was pressed.
     skip_at: Instant,
-    /// During a burst of skips: the playlist and song to jump to once the presses stop.
-    skip_to: Option<(String, String)>,
+    /// During a burst of skips: the jump to make once the presses stop.
+    skip_to: Option<Jump>,
     ahead: Ahead,
     /// When the player page was last started.
     engine_at: Instant,
@@ -759,9 +766,9 @@ fn skip(app: &mut App, step: isize) {
     let burst = app.skip_to.is_some() || app.skip_at.elapsed() < Duration::from_millis(400);
     app.skip_at = Instant::now();
     match neighbour(app, step) {
-        Some((ctx, tr)) if burst => {
-            app.skip_to = Some((ctx.clone(), tr.uri.clone()));
-            show_playing(app, &ctx, &tr);
+        Some(j) if burst => {
+            show_playing(app, &j.ctx, &j.track);
+            app.skip_to = Some(j);
             unsafe {
                 SetTimer(Some(app.main), T_SKIP, 300, None);
             }
@@ -772,31 +779,70 @@ fn skip(app: &mut App, step: isize) {
         },
         guess => {
             engine::send(if step > 0 { "{\"t\":\"next\"}" } else { "{\"t\":\"prev\"}" }.into());
-            if let Some((ctx, tr)) = guess {
-                show_playing(app, &ctx, &tr);
+            if let Some(j) = guess {
+                show_playing(app, &j.ctx, &j.track);
             }
         }
     }
 }
 
-/// The song `step` places from the current one in its playlist, when that is certain: the
-/// playlist's songs are loaded and shuffle and repeat-one are off.
-fn neighbour(app: &App, step: isize) -> Option<(String, Track)> {
+/// Makes the jump a burst of skips ended on.
+fn jump(app: &mut App) {
+    let Some(j) = app.skip_to.take() else { return };
+    app.ahead.touch();
+    // By its address, which still finds it if the playlist has changed since; a song in there twice
+    // only by its place.
+    let twice = songs_of(app, &j.ctx).is_some_and(|s| s.iter().filter(|t| t.uri == j.track.uri).count() > 1);
+    play(app, &j.ctx, if twice { From::Index(j.at) } else { From::Song(&j.track.uri) });
+}
+
+/// Drops the jump a burst of skips is waiting to make: something newer was asked for. What plays
+/// is shown again with Spotify's next state.
+fn drop_jump(app: &mut App) {
+    if app.skip_to.take().is_some() {
+        app.ahead.uri = None;
+        unsafe {
+            let _ = KillTimer(Some(app.main), T_SKIP);
+        }
+    }
+}
+
+/// The loaded songs of the playlist with this address.
+fn songs_of<'a>(app: &'a App, ctx: &str) -> Option<&'a [Track]> {
+    let pl = app.ui.playlists.as_ref()?.iter().find(|p| p.uri == ctx)?;
+    app.ui.tracks.get(&pl.id).map(|t| t.items.as_slice())
+}
+
+/// The song `step` places from the current one in its playlist, passing over those that can't
+/// play, when that is certain: the playlist's songs are loaded, shuffle and repeat-one are off, and
+/// the current song is in there once, or is one a burst of skips has come to.
+fn neighbour(app: &App, step: isize) -> Option<Jump> {
     let n = &app.ui.now;
     if !n.active || n.shuffle || n.repeat == 2 {
         return None;
     }
-    let pl = app.ui.playlists.as_ref()?.iter().find(|p| p.uri == n.ctx)?;
-    let items = &app.ui.tracks.get(&pl.id)?.items;
-    let at = items.iter().position(|t| t.uri == n.uri)? as isize + step;
-    let at = if at >= 0 && (at as usize) < items.len() {
-        at as usize
-    } else if n.repeat == 1 && !items.is_empty() {
-        at.rem_euclid(items.len() as isize) as usize
-    } else {
-        return None;
-    };
-    Some((pl.uri.clone(), items[at].clone()))
+    let items = songs_of(app, &n.ctx)?;
+    let mut at = match &app.skip_to {
+        Some(j) if j.ctx == n.ctx => j.at,
+        _ => {
+            let mut places = items.iter().enumerate().filter(|(_, t)| t.uri == n.uri).map(|(i, _)| i);
+            match (places.next(), places.next()) {
+                (Some(i), None) => i,
+                _ => return None,
+            }
+        }
+    } as isize;
+    for _ in 0..items.len() {
+        at += step;
+        if n.repeat == 1 {
+            at = at.rem_euclid(items.len() as isize);
+        }
+        let track = items.get(usize::try_from(at).ok()?)?;
+        if !track.uri.is_empty() {
+            return Some(Jump { ctx: n.ctx.clone(), at: at as usize, track: track.clone() });
+        }
+    }
+    None
 }
 
 // ---- Searching for songs ----------------------------------------------------------------------
@@ -834,7 +880,7 @@ fn play_song(app: &mut App, pl: &Playlist, j: usize) {
         Some(tr) if panel::is_liked(&pl.uri) => From::Song(&tr.uri),
         _ => From::Index(j),
     };
-    play(&pl.uri, from);
+    play(app, &pl.uri, from);
     if let Some(tr) = tr {
         show_playing(app, &pl.uri, &tr);
     }
@@ -1229,7 +1275,8 @@ fn random_start(pl: &Playlist, songs: Option<&Tracks>) -> Option<usize> {
 }
 
 /// Asks the page to play a playlist.
-fn play(playlist: &str, from: From) {
+fn play(app: &mut App, playlist: &str, from: From) {
+    drop_jump(app);
     let from = match from {
         From::Index(i) => format!("\"offset\":{i}"),
         From::Song(uri) => format!("\"uri\":{}", js(uri)),
@@ -1243,8 +1290,8 @@ fn play(playlist: &str, from: From) {
 /// The widget's play button while nothing plays: the last playlist again, from the song it was
 /// on. Before the player is ready it opens the flyout instead, where the state shows.
 fn resume_last(app: &mut App) {
-    match &app.last {
-        Some(l) if app.ui.status == Status::Ready => play(&l.uri, if l.track.is_empty() { From::Index(0) } else { From::Last(&l.track) }),
+    match app.last.clone() {
+        Some(l) if app.ui.status == Status::Ready => play(app, &l.uri, if l.track.is_empty() { From::Index(0) } else { From::Last(&l.track) }),
         _ => show_panel(app),
     }
 }
@@ -1697,6 +1744,13 @@ fn on_engine(app: &mut App, raw: &str) {
             app.ahead = Ahead::default();
             toast(app, text(&v, "msg"));
         }
+        // Spotify's player couldn't play a song: the guess goes at once, and a moment later the page
+        // says what came of it.
+        "playFailing" => app.ahead = Ahead::default(),
+        "playFailed" => {
+            toast(app, text(&v, "msg"));
+            log_play_failure(&text(&v, "why"));
+        }
         "image" => {
             let key = text(&v, "key");
             // Spotify's script shares the page, so the size is checked before anything is worked out from it.
@@ -1851,6 +1905,9 @@ fn open_in_browser(url: &str) {
 }
 
 fn act(app: &mut App, a: Act) {
+    if matches!(a, Act::Toggle | Act::SignOut) {
+        drop_jump(app);
+    }
     let n = &app.ui.now;
     match a {
         Act::SignIn => {
@@ -1977,15 +2034,16 @@ fn act(app: &mut App, a: Act) {
         Act::PlayAll => {
             // From the first song.
             if let View::Playlist(i) = app.ui.view {
-                if let Some(pl) = app.ui.playlist(i) {
-                    play(&pl.uri, From::Index(0));
+                if let Some(uri) = app.ui.playlist(i).map(|p| p.uri.clone()) {
+                    play(app, &uri, From::Index(0));
                 }
             }
         }
         Act::ShuffleAll => {
             if let View::Playlist(i) = app.ui.view {
-                if let Some(pl) = app.ui.playlist(i) {
-                    play(&pl.uri, From::Shuffled(random_start(pl, app.ui.tracks.get(&pl.id))));
+                if let Some(pl) = app.ui.playlist(i).cloned() {
+                    let start = random_start(&pl, app.ui.tracks.get(&pl.id));
+                    play(app, &pl.uri, From::Shuffled(start));
                 }
             }
         }
@@ -2048,6 +2106,7 @@ fn act(app: &mut App, a: Act) {
             // be handed the old sign-in when it is back.
             store::set_refresh_token(None);
             store::LastPlayed::forget();
+            let _ = std::fs::remove_file(store::data_dir().join(PLAYBACK_LOG));
             app.last = None;
             app.ui.remembered = false;
             engine::send("{\"t\":\"signOut\"}".into());
@@ -2066,7 +2125,7 @@ fn act(app: &mut App, a: Act) {
         // From its album: the only list a found song is known to be in.
         Act::Track(j) if app.ui.view == View::Search => {
             if let Some(f) = app.ui.search.found.get(j).cloned() {
-                play(&f.album, From::Song(&f.track.uri));
+                play(app, &f.album, From::Song(&f.track.uri));
                 show_playing(app, &f.album, &f.track);
             }
         }
@@ -2118,12 +2177,14 @@ fn set_volume(app: &mut App, v: f32) {
 /// of a list, Enter presses the focused control and Space too (play or pause when nothing is
 /// focused). Left and Right move a focused slider, else go to the previous or next song; Home and
 /// End go to the first and last control; Escape closes the volume pop-up, empties the search box,
-/// goes back or hides. While the search box has the focus its own keys come first.
-fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) {
+/// goes back or hides. While the search box has the focus its own keys come first. Held down
+/// (`repeat`), a key moves or scrolls on, but presses nothing again.
+fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool, repeat: bool) {
     if a.ui.editing() && !a.ui.vol_open && box_key(a, key, shift, ctrl) {
         return;
     }
     match key {
+        VK_RETURN | VK_SPACE if repeat => {}
         VK_ESCAPE => {
             if a.ui.vol_open {
                 a.ui.vol_open = false;
@@ -2175,6 +2236,7 @@ fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) {
                 }
                 Some(Act::Volume) => nudge_volume(a, sign as f32),
                 Some(_) => {}
+                None if repeat => {}
                 None => act(a, if key == VK_RIGHT { Act::Next } else { Act::Prev }),
             }
         }
@@ -2349,12 +2411,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             WM_TIMER => {
                 if wparam.0 == T_SKIP {
                     let _ = KillTimer(Some(hwnd), T_SKIP);
-                    with(|a| {
-                        if let Some((ctx, uri)) = a.skip_to.take() {
-                            a.ahead.touch();
-                            play(&ctx, From::Song(&uri));
-                        }
-                    });
+                    with(jump);
                 } else if wparam.0 == T_RESTART {
                     let _ = KillTimer(Some(hwnd), T_RESTART);
                     with(start_engine);
@@ -2663,7 +2720,8 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 let key = VIRTUAL_KEY(wparam.0 as u16);
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-                with(|a| panel_key(a, key, shift, ctrl));
+                let repeat = lparam.0 >> 30 & 1 != 0;
+                with(|a| panel_key(a, key, shift, ctrl, repeat));
                 LRESULT(0)
             }
             WM_CHAR => {
@@ -2733,20 +2791,36 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     }
 }
 
-/// Release builds abort on a panic; record it first, in a log kept under 64 KB.
+/// Release builds abort on a panic; record it first.
 fn log_panics() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let path = store::data_dir().join("crash.log");
-        let _ = std::fs::create_dir_all(store::data_dir());
-        let append = std::fs::metadata(&path).map_or(true, |m| m.len() < 64 * 1024);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&path) {
-            use std::io::Write;
-            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let _ = writeln!(f, "{secs} aux {} {info}", env!("CARGO_PKG_VERSION"));
-        }
+        log_line("crash.log", &info.to_string());
         default(info);
     }));
+}
+
+/// The songs Spotify's player couldn't play, and what may be why. It stays on this PC, for the user
+/// to look at or attach to a report, and goes with the sign-in.
+const PLAYBACK_LOG: &str = "playback.log";
+
+/// `why` is from the page, which Spotify's script shares: one line of plain text, kept short.
+fn log_play_failure(why: &str) {
+    let why: String = why.chars().filter(|c| !c.is_control()).take(400).collect();
+    let trouble = engine::recent_trouble();
+    log_line(PLAYBACK_LOG, &format!("{why}; {}", if trouble.is_empty() { "no refused request seen".into() } else { trouble.join(", ") }));
+}
+
+/// Adds a line to a log in the data folder, which starts again at 64 KB.
+fn log_line(file: &str, line: &str) {
+    let path = store::data_dir().join(file);
+    let _ = std::fs::create_dir_all(store::data_dir());
+    let append = std::fs::metadata(&path).map_or(true, |m| m.len() < 64 * 1024);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&path) {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "{secs} aux {} {line}", env!("CARGO_PKG_VERSION"));
+    }
 }
 
 /// A copy started from anywhere but the install folder installs itself there and starts that

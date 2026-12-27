@@ -129,6 +129,7 @@ function status(s, msg) { send({ t: 'status', s, msg: msg || '' }); }
 
 // ---- Web API -----------------------------------------------------------------------------------
 const API = 'https://api.spotify.com/v1/';
+// `opts.still` says whether the request is still wanted, once it has had to wait.
 async function api(path, opts = {}, retried = false) {
   // The next page of a list comes as a whole address; the sign-in goes to Spotify's Web API only.
   const r = await fetch(API + (path.startsWith(API) ? path.slice(API.length) : path),
@@ -140,7 +141,7 @@ async function api(path, opts = {}, retried = false) {
     if (JSON.stringify(said).includes('QUOTA_EXCEEDED')) return r;
     const wait = Math.min(30, Number(r.headers.get('Retry-After')) || 2);
     await new Promise(res => setTimeout(res, wait * 1000));
-    return api(path, opts, true);
+    return opts.still && !opts.still() ? r : api(path, opts, true);
   }
   return r;
 }
@@ -330,10 +331,23 @@ function makePlayer() {
     setTimeout(() => { if (player === mine && !deviceId) mine.connect(); }, RETRY * (refusals || 1));
   });
   player.addListener('account_error', () => status('failed', 'Spotify Premium is needed to play.'));
-  player.addListener('playback_error', e => send({ t: 'error', msg: 'Couldn’t play that: ' + e.message }));
+  player.addListener('playback_error', e => playFailed(e.message));
   player.addListener('autoplay_failed', () => send({ t: 'error', msg: 'Windows blocked playback. Press play again.' }));
   player.addListener('player_state_changed', s => { lastState = s; states++; sendState(s); stateSeen(); });
   player.connect();
+}
+// Spotify's player couldn't play a song. It gives no reason, and then goes on to the next song by
+// itself, unless there is none or it has failed several times in a row.
+async function playFailed(message) {
+  const uri = () => here() ? lastState.track_window.current_track.uri : 'nothing';
+  const was = uri(), mine = choice;
+  send({ t: 'playFailing' });
+  for (const end = Date.now() + 2000; Date.now() < end && uri() === was;) await new Promise(r => setTimeout(r, 50));
+  if (!refresh) return; // signed out meanwhile
+  const now = uri(), skipped = now !== was && now !== 'nothing' && mine === choice;
+  send({ t: 'playFailed', msg: message !== 'Playback error' ? 'Couldn’t play that: ' + message
+      : skipped ? 'Spotify couldn’t play a song, so it skipped it.' : 'Spotify couldn’t play that song.',
+    why: `${message}: ${was}${now !== was ? ', then ' + now : ''}${navigator.onLine ? '' : ', offline'}` });
 }
 function sendState(s) {
   if (!s || !s.track_window || !s.track_window.current_track) { send({ t: 'state', active: false }); setSession(null); return; }
@@ -364,19 +378,21 @@ if ('mediaSession' in navigator) {
 
 const here = () => !!(lastState && lastState.track_window && lastState.track_window.current_track);
 // With `last`, the song asked for may no longer be there: refused, it starts from the first one.
-async function playHere(body, last) {
+// Once something newer was asked for (`still`), it isn't sent again, and nothing is said.
+async function playHere(body, still, last) {
   if (!deviceId) { send({ t: 'error', msg: 'The player isn’t ready yet.' }); return; }
   if (player) player.activateElement();
-  const r = await api('me/player/play?device_id=' + deviceId, { method: 'PUT', body: JSON.stringify(body) });
-  if (last && r.status >= 400 && r.status < 500 && r.status !== 429) return playHere({ ...body, offset: { position: 0 } });
+  const r = await api('me/player/play?device_id=' + deviceId, { method: 'PUT', body: JSON.stringify(body), still });
+  if (!r.ok && !still()) return false;
+  if (last && r.status >= 400 && r.status < 500 && r.status !== 429) return playHere({ ...body, offset: { position: 0 } }, still);
   if (!r.ok) failed(r.status === 404 ? 'Spotify lost the player. Try again in a moment.' : 'Couldn’t start playback (HTTP ' + r.status + ').');
   return r.ok;
 }
 // Nothing plays on Aux: brings over what Spotify last had elsewhere.
-async function resumeHere() {
+async function resumeHere(still) {
   if (!deviceId) return;
-  const r = await api('me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [deviceId], play: true }) });
-  if (!r.ok) send({ t: 'error', msg: 'Nothing to resume. Pick a playlist.' });
+  const r = await api('me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [deviceId], play: true }), still });
+  if (!r.ok && still()) send({ t: 'error', msg: 'Nothing to resume. Pick a playlist.' });
 }
 // A command didn't take: say so, and send the real state again, since the app may have shown
 // the change ahead of Spotify.
@@ -418,7 +434,14 @@ async function startedAfter(since, context) {
   return false;
 }
 let plays = 0;
+// Goes up with everything asked for that decides what plays, so an older request that had to wait
+// can tell that it no longer counts.
+let choice = 0, latestPlay = 0;
+const CHOICES = ['play', 'toggle', 'resume', 'pause', 'next', 'prev', 'signOut'];
 async function cmd(m) {
+  if (CHOICES.includes(m.t)) choice++;
+  const chosen = choice, still = () => chosen === choice;
+  if (m.t === 'play' || m.t === 'signOut') latestPlay = chosen;
   try {
     switch (m.t) {
       case 'init':
@@ -445,22 +468,23 @@ async function cmd(m) {
         // checked, and set again, once the playlist plays.
         const mine = ++plays;
         if (m.shuffle && deviceId) await setMode('shuffle', true, true);
+        if (latestPlay !== chosen) break;
         const since = states;
         const body = { context_uri: m.context };
         if (m.uri) body.offset = { uri: m.uri };
         else if (m.offset >= 0) body.offset = { position: m.offset };
-        if (!await playHere(body, m.last) || !m.shuffle) break;
+        if (!await playHere(body, still, m.last) || !m.shuffle) break;
         if (!await startedAfter(since, m.context) || mine !== plays) break;
         if (!await setMode('shuffle', true)) { failed('Couldn’t change shuffle.'); break; }
         // How many songs it has isn't known, so no random one could be asked for: go on to one.
-        if (!body.offset && mine === plays && here()) await player.nextTrack();
+        if (!body.offset && mine === plays && still() && here()) await player.nextTrack();
         break;
       }
       case 'toggle':
-        if (here()) { player.activateElement(); await player.togglePlay(); } else await resumeHere();
+        if (here()) { player.activateElement(); await player.togglePlay(); } else await resumeHere(still);
         break;
       case 'resume':
-        if (here()) { player.activateElement(); await player.resume(); } else await resumeHere();
+        if (here()) { player.activateElement(); await player.resume(); } else await resumeHere(still);
         break;
       case 'pause': if (here()) await player.pause(); break;
       case 'next': if (here()) await player.nextTrack(); break;

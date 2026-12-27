@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
@@ -42,6 +43,35 @@ struct Engine {
 thread_local! {
     static ENGINE: RefCell<Engine> = RefCell::new(Engine::default());
     static INBOX: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+    static TROUBLE: RefCell<VecDeque<(Instant, String)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Notes something that may be why a song doesn't play.
+fn trouble(what: String) {
+    TROUBLE.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.len() == 8 {
+            t.pop_front();
+        }
+        t.push_back((Instant::now(), what));
+    });
+}
+
+/// What went wrong in the player in the last minute: requests servers refused, and processes that
+/// ended. Spotify's player itself only says that a song failed, never why.
+pub fn recent_trouble() -> Vec<String> {
+    TROUBLE.with(|t| {
+        let t = t.borrow();
+        t.iter().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)).map(|(at, what)| format!("{what} {} s before", at.elapsed().as_secs())).collect()
+    })
+}
+
+/// An address's host and the start of its path: what it is for, without what follows the `?`, which
+/// can hold a search or a sign-in.
+fn service(url: &str) -> String {
+    let plain = url.split(['?', '#']).next().unwrap_or_default();
+    let parts: Vec<&str> = plain.split('/').skip(2).take(3).collect();
+    parts.join("/").chars().filter(|c| !c.is_control()).take(120).collect()
 }
 
 fn post(text: String) {
@@ -267,12 +297,33 @@ fn setup(env: &ICoreWebView2Environment, controller: ICoreWebView2Controller) ->
             })),
             &mut token,
         )?;
+        // Every answer, also those to the frame Spotify's player runs in: refusals are noted. The
+        // player starts without this too.
+        if let Ok(webview) = webview.cast::<ICoreWebView2_2>() {
+            let _ = webview.add_WebResourceResponseReceived(
+                &WebResourceResponseReceivedEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args {
+                        let mut status = 0;
+                        args.Response()?.StatusCode(&mut status)?;
+                        if status >= 400 {
+                            let mut uri = PWSTR::null();
+                            args.Request()?.Uri(&mut uri)?;
+                            trouble(format!("HTTP {status} from {}", service(&take_pwstr(uri))));
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
         webview.add_ProcessFailed(
             &ProcessFailedEventHandler::create(Box::new(|_, args| {
                 let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                 if let Some(a) = args {
                     let _ = a.ProcessFailedKind(&mut kind);
                 }
+                // Other ones (sound, graphics, content protection) come back by themselves.
+                trouble(format!("process failure {}", kind.0));
                 // The browser or the page's process ended; the app starts it again.
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                     || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED

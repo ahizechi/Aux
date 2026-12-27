@@ -26,6 +26,15 @@
       this._events = new EventSource(BASE + '/events?device=' + this._id);
       this._events.addEventListener('not_ready', () => this._emit('not_ready', { device_id: this._id }));
       this._events.addEventListener('page', e => window.chrome.webview.postMessage(e.data));
+      this._events.addEventListener('fail', async e => {
+        // The real player runs in a frame of Spotify's own, and asks for licences there.
+        const frame = document.createElement('iframe');
+        frame.src = BASE + '/frame';
+        await new Promise(r => { addEventListener('message', r, { once: true }); document.body.appendChild(frame); });
+        frame.remove();
+        this._emit('playback_error', { message: 'Playback error' });
+        if (JSON.parse(e.data).skips) this._op('next');
+      });
       this._events.onmessage = e => { this._state = JSON.parse(e.data); this._emit('player_state_changed', this._state); };
       this._emit('ready', { device_id: this._id });
       return true;

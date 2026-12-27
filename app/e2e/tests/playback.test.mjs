@@ -2,7 +2,8 @@
 // and Web Playback SDK (Spotify Connect state kept by the fake; no audio).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ID, ROLE, STATE_CHECKED, VK, regValue, until } from '../lib/app.mjs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { ID, PLAYBACK_LOG, ROLE, STATE_CHECKED, VK, regValue, until } from '../lib/app.mjs';
 import { library } from '../lib/fake-spotify.mjs';
 import { suite } from '../lib/suite.mjs';
 
@@ -312,4 +313,140 @@ test('a cover message whose size and picture don’t match is refused, and Aux c
   await app.press('Playlist 1, 5 songs');
   await app.press('Song 1.1 by Artist 1');
   await app.waitFor('Song 1.1 by Artist 1, playing');
+});
+
+const pause = ms => new Promise(r => setTimeout(r, ms));
+const ops = op => t.fake.find('POST', '/e2e/op').filter(r => JSON.parse(r.body).op === op).length;
+const starts = () => t.fake.find('PUT', '/v1/me/player/play').length;
+async function playing(settings) {
+  const app = await signedInWithDevice(settings);
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await app.waitFor('Song 1.1 by Artist 1, playing');
+  return app;
+}
+
+test('a key held down skips one song, and pauses once', async () => {
+  const app = await playing();
+  await app.press(ID.shuffle); // nothing to merge the skips into
+  await waitPlayback(p => p.shuffle, 'shuffle to be on');
+  await app.combo(0, VK.right, 'hold');
+  for (let i = 0; i < 10; i++) await app.combo(0, VK.right, 'repeat');
+  await waitPlayback(p => p.index === 1, 'the next song');
+  await app.combo(0, VK.space, 'hold');
+  for (let i = 0; i < 10; i++) await app.combo(0, VK.space, 'repeat');
+  await waitPlayback(p => p.paused, 'it to pause');
+  await pause(500);
+  assert.deepEqual([ops('next'), ops('toggle')], [1, 1]);
+});
+
+test('pausing straight after quick presses of Next stays paused, on the song Spotify is on', async () => {
+  const app = await playing();
+  for (let i = 0; i < 3; i++) await app.mediaKey(VK.next);
+  await app.mediaKey(VK.playPause);
+  await waitPlayback(p => p.paused, 'it to pause');
+  await pause(800); // the jump the presses would have made is after 300 ms
+  assert.deepEqual([starts(), play().paused, play().index], [1, true, 1]);
+  await app.waitFor('Song 1.2 by Artist 2, playing');
+});
+
+test('a song picked straight after quick presses of Next is the one that plays', async () => {
+  const app = await playing();
+  const first = await app.waitFor('Song 1.1 by Artist 1, playing');
+  for (let i = 0; i < 3; i++) await app.mediaKey(VK.next);
+  await app.driver.cmd('press ' + first.id);
+  await until(() => starts() === 2, 'the song to be asked for');
+  await pause(800);
+  assert.deepEqual([starts(), play().index], [2, 0]);
+  await app.waitFor('Song 1.1 by Artist 1, playing');
+});
+
+test('quick presses of Next go on from the right copy of a song that is in the playlist twice', async () => {
+  const songs = t.fake.state.lib.tracks.pl0000;
+  songs[3] = { ...songs[1] }; // 1 2 3 2 5
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press('Song 1.3 by Artist 3');
+  await waitPlayback(p => p.index === 2, 'the third song to play');
+  await app.waitFor('Song 1.3 by Artist 3, playing');
+  for (let i = 0; i < 2; i++) await app.mediaKey(VK.next);
+  await waitPlayback(p => p.index === 4, 'the fifth song');
+  await pause(800);
+  assert.equal(play().index, 4);
+  await app.waitFor('Song 1.5 by Artist 5, playing');
+});
+
+test('quick presses of Next that end on the second copy of a song play that one', async () => {
+  const songs = t.fake.state.lib.tracks.pl0000;
+  songs[4] = { ...songs[0] }; // 1 2 3 4 1
+  const app = await signedInWithDevice();
+  await app.press('Playlist 1, 5 songs');
+  await app.press('Song 1.2 by Artist 2');
+  await app.waitFor('Song 1.2 by Artist 2, playing');
+  for (let i = 0; i < 3; i++) await app.mediaKey(VK.next);
+  await waitPlayback(p => p.index === 4, 'the last song');
+  await pause(800);
+  assert.equal(play().index, 4);
+});
+
+test('quick presses of Next pass over a song that can’t play', async () => {
+  t.fake.state.lib.tracks.pl0000[2].uri = '';
+  const app = await playing();
+  for (let i = 0; i < 2; i++) await app.mediaKey(VK.next);
+  await waitPlayback(p => p.index === 3, 'the fourth song');
+  await pause(800);
+  assert.equal(play().index, 3);
+  await app.waitFor('Song 1.4 by Artist 4, playing');
+});
+
+test('a song Spotify made wait doesn’t start over one picked since', async () => {
+  const app = await playing();
+  t.fake.fail('PUT', '/v1/me/player/play', 429, { headers: { 'Retry-After': '2', 'Access-Control-Expose-Headers': 'Retry-After' } });
+  await app.press('Song 1.4 by Artist 4');
+  await until(() => starts() === 2, 'the first pick to be sent');
+  await app.press('Song 1.2 by Artist 2');
+  await waitPlayback(p => p.index === 1, 'the second pick to play');
+  await pause(2800);
+  assert.deepEqual([starts(), play().index], [3, 1]);
+  assert.equal((await app.tree()).status, null, 'nothing is reported');
+});
+
+test('a song Spotify made wait still plays when nothing else was asked for', async () => {
+  const app = await playing();
+  t.fake.fail('PUT', '/v1/me/player/play', 429, { headers: { 'Retry-After': '1', 'Access-Control-Expose-Headers': 'Retry-After' } });
+  await app.press('Song 1.4 by Artist 4');
+  await waitPlayback(p => p.index === 3, 'the song to play');
+});
+
+test('Next while Shuffle play is finding a first song skips once', async () => {
+  t.fake.state.lib.lists[1].total = null;
+  const app = await signedInWithDevice();
+  t.fake.state.losesShuffle = 1;
+  await app.press('Playlist 2');
+  await app.waitFor('Shuffle play');
+  t.fake.lag(1000);
+  await app.press('Shuffle play');
+  await waitPlayback(p => p.list === 'pl0001', 'the playlist to start');
+  await until(() => t.fake.find('PUT', '/v1/me/player/shuffle').length === 2, 'shuffle to be set again');
+  await app.mediaKey(VK.next);
+  await waitPlayback(p => p.shuffle, 'shuffle to be on');
+  await pause(500);
+  assert.equal(ops('next'), 1);
+});
+
+test('a song Spotify can’t play is explained and noted on this PC until sign-out', async () => {
+  rmSync(PLAYBACK_LOG, { force: true });
+  const app = await playing();
+  t.fake.failSong();
+  await app.waitStatus('Spotify couldn’t play a song, so it skipped it.');
+  await app.waitFor('Song 1.2 by Artist 2, playing');
+  const line = await until(() => existsSync(PLAYBACK_LOG) && readFileSync(PLAYBACK_LOG, 'utf8'), 'the note');
+  assert.match(line, /^\d+ aux [\d.]+ Playback error: spotify:track:t0x0, then spotify:track:t0x1; .*HTTP 403 from spclient\.wg\.spotify\.com\/widevine-license\/v1 \d+ s before\r?\n$/);
+  assert.ok(!line.includes('secret'), 'only the start of an address is kept');
+  t.fake.failSong({ skips: false });
+  await app.waitStatus('Spotify couldn’t play that song.');
+  await app.press(ID.back);
+  await app.press(ID.settings);
+  await app.press(ID.signOut);
+  await until(() => !existsSync(PLAYBACK_LOG), 'the notes to be gone');
 });

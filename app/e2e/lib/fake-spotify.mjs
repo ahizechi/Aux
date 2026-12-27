@@ -12,7 +12,7 @@ import { createServer } from 'node:https';
 import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 
-export const HOSTS = ['accounts.spotify.com', 'api.spotify.com', 'sdk.scdn.co', 'i.scdn.co'];
+export const HOSTS = ['accounts.spotify.com', 'api.spotify.com', 'sdk.scdn.co', 'i.scdn.co', 'spclient.wg.spotify.com'];
 export const REDIRECT = 'http://127.0.0.1:8989/login';
 const SDK_SOURCE = readFileSync(new URL('./fake-sdk.js', import.meta.url), 'utf8');
 
@@ -152,6 +152,9 @@ export async function startFakeSpotify({ certDir, clientId }) {
     playElsewhere(context, song) { Object.assign(s.play, { context, extra: song, pos: 0, at: Date.now(), paused: false }); push(); },
     /// Spotify loses the player for a moment: the SDK says its device is gone.
     dropDevice() { for (const d of s.devices.values()) for (const c of d.streams) c.write('event: not_ready\ndata: {}\n\n'); },
+    /// Spotify's player can't play the song it is on: in the frame it runs in, the licence for it is
+    /// refused. It says so, and goes on to the next one if it `skips`, as the real one does.
+    failSong({ skips = true } = {}) { for (const d of s.devices.values()) for (const c of d.streams) c.write(`event: fail\ndata: ${JSON.stringify({ skips })}\n\n`); },
     /// Spotify's script, which runs in the player page, sends the app this message itself.
     sendAsPage(message) { for (const d of s.devices.values()) for (const c of d.streams) c.write(`event: page\ndata: ${JSON.stringify(message)}\n\n`); },
     /// A refresh token issued to the app now counts as revoked.
@@ -213,6 +216,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
   function skip(step) {
     const p = s.play, n = songsOf(p.list).length;
     let i = p.index + step;
+    while (songsOf(p.list)[i]?.uri === '') i += step; // a song that is gone isn't played
     if (p.extra && step < 0) { p.extra = null; i = p.index; }
     else if (p.extra || (i >= n && p.repeat === 'off' && s.after.length)) {
       const at = p.extra ? s.after.indexOf(p.extra) + 1 : 0;
@@ -263,6 +267,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
     if (host === 'accounts.spotify.com') return accounts(req, res, url, q, body);
     if (host === 'api.spotify.com') return api(req, res, url, q, body);
     if (host === 'sdk.scdn.co') return sdk(req, res, url, q, body);
+    if (host === 'spclient.wg.spotify.com') return apiError(res, 403, 'No licence');
     if (host === 'i.scdn.co') {
       const i = Number(url.pathname.split('/c').pop()) || 0;
       return send(res, 200, png(64, [40 + (i * 53) % 200, 80 + (i * 31) % 160, 160]), { 'Content-Type': 'image/png' });
@@ -413,6 +418,10 @@ export async function startFakeSpotify({ certDir, clientId }) {
   function sdk(req, res, url, q, body) {
     if (req.method === 'GET' && url.pathname === '/spotify-player.js') {
       return send(res, 200, SDK_SOURCE, { 'Content-Type': 'text/javascript' });
+    }
+    if (req.method === 'GET' && url.pathname === '/e2e/frame') {
+      return send(res, 200, `<script>fetch('https://spclient.wg.spotify.com/widevine-license/v1/audio/license?song=secret', { method: 'POST' })
+        .finally(() => parent.postMessage('refused', '*'))</script>`, { 'Content-Type': 'text/html' });
     }
     if (req.method === 'POST' && url.pathname === '/e2e/register') {
       const b = JSON.parse(body || '{}');
