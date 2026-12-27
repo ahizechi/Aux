@@ -4,6 +4,8 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
 ### Added
 
 - Search: click the magnifying glass at the top of the panel, or just start typing. It finds songs in Liked Songs and the
