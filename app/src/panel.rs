@@ -1902,7 +1902,7 @@ impl Ui {
         glass::Glass {
             dark: t.dark,
             radius,
-            tint: if t.dark { t.dock.mix(t.text, 0.07) } else { t.dock.mix(Rgb(0xFFFFFF), 0.6) },
+            tint: if t.dark { t.dock.mix(Rgb(0), 0.5) } else { t.dock.mix(Rgb(0xFFFFFF), 0.6) },
             frosted: self.frosted,
         }
     }

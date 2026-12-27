@@ -380,7 +380,7 @@ fn shade(back: &Drawn, r: (f32, f32, f32, f32), s: f32, g: &Glass, mut put: impl
     // How much of the light and dark behind comes through, and of the colour.
     let (light, colour) = match (g.frosted, g.dark) {
         (true, _) => (0.05, 0.12),
-        (_, true) => (0.20, 0.60),
+        (_, true) => (0.11, 0.32),
         (_, false) => (0.24, 0.80),
     };
     let tint: Px = [(g.tint.0 & 0xFF) as f32 / 255.0, ((g.tint.0 >> 8) & 0xFF) as f32 / 255.0, ((g.tint.0 >> 16) & 0xFF) as f32 / 255.0, 0.0];
@@ -404,7 +404,7 @@ fn shade(back: &Drawn, r: (f32, f32, f32, f32), s: f32, g: &Glass, mut put: impl
 
     let turn = LIGHT * std::f32::consts::TAU;
     let (lx, ly) = (turn.cos(), turn.sin());
-    let shine = if g.dark { 0.85 } else { 1.0 };
+    let shine = if g.dark { 0.72 } else { 1.0 };
     let (wide, tight) = if g.dark { (0.34 + 0.26 * busy, 0.30) } else { (0.10 + 0.16 * busy, 0.10) };
 
     // The flat middle, clear of the bevel and the corners, needs none of the sums for the edge.
