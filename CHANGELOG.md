@@ -4,6 +4,14 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
+### Added
+
+- More than one display: drag the player onto another display's taskbar and it stays there. The panel opens on that
+  display too. This needs **Show my taskbar on all displays** in Windows' Settings, under Personalisation, Taskbar,
+  Taskbar behaviours. If the display is unplugged the player comes back to the main taskbar, and returns with the display.
+
 ## [0.5.1] - 2026-12-27
 
 ### Changed
