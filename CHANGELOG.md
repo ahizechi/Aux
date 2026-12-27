@@ -4,6 +4,23 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-27
+
+### Changed
+
+- When Spotify can't play a song, Aux says so in plain words and tells you if Spotify skipped it. It also notes the song
+  and any request that was refused in a small file on your PC, `playback.log`, to help find out why. See
+  [Privacy](README.md#privacy).
+
+### Fixed
+
+- Holding down a Next, Previous or Play key counts as one press. It could skip dozens of songs.
+- Pausing or picking another song straight after pressing Next several times is no longer undone a moment later.
+- Pressing Next several times quickly goes to the right song when the playlist has a song twice or one that is no longer
+  available.
+- A song that Spotify kept waiting no longer starts over one you picked after it.
+- Pressing Next just after Shuffle play could skip two songs instead of one.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added
