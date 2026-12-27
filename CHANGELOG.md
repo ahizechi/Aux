@@ -4,6 +4,8 @@ What changed in each version of Aux, newest first.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-27
+
 ### Changed
 
 - Dark Glass is much darker, so text on it is easier to read over bright windows and wallpapers.
