@@ -1,10 +1,11 @@
 //! The taskbar widget: what's playing (cover, song, artist, a thin progress line) with previous,
 //! play/pause and next, inside the taskbar itself. It is the app's way in: click it for the flyout
-//! (right-click offers only Quit). It is a child window of Explorer's taskbar (Shell_TrayWnd),
-//! so it moves, hides and auto-hides with it. Dragged along the taskbar it follows the pointer, over
-//! whatever is there; let go, it glides into the nearest free gap between the Start and app
-//! buttons, the notification area and other programs' widgets, found with UI Automation. It draws
-//! with per-pixel alpha (a layered child window) for its rounded corners.
+//! (right-click offers only Quit). It is a child window of Explorer's taskbar (Shell_TrayWnd, or
+//! another display's Shell_SecondaryTrayWnd), so it moves, hides and auto-hides with it. Dragged along
+//! the taskbar it follows the pointer, over whatever is there, and onto another display's; let go, it
+//! glides into the nearest free gap between the Start and app buttons, the notification area and other
+//! programs' widgets, found with UI Automation. It draws with per-pixel alpha (a layered child window)
+//! for its rounded corners.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -128,7 +129,13 @@ fn buttons(cw: f32) -> [(Hit, f32); 3] {
 
 pub struct Band {
     pub hwnd: HWND,
+    /// The taskbar it is in.
     tray: HWND,
+    /// The display it was dragged to (`display_of`), empty for the main taskbar. While that display
+    /// has no taskbar the widget is in the main one, and goes back when it has one again.
+    home: String,
+    /// When it was put into this taskbar.
+    since: Instant,
     /// Left edge in taskbar pixels, once placed.
     left: Option<i32>,
     /// Where it was dragged to (taskbar pixels); it sits in the free spot nearest to this.
@@ -158,6 +165,8 @@ pub struct Band {
     pub dragging: bool,
     /// Let go and gliding into place: from where (taskbar pixels), and since when. To `want`.
     glide: Option<(i32, Instant)>,
+    /// Let go before this taskbar's buttons were known: it glides into place once they are.
+    pub landing: bool,
     tracking: bool,
     /// Drawing surface, kept between frames: a DIB section, its DC and a Direct2D target on it.
     surface: Option<Surface>,
@@ -165,17 +174,58 @@ pub struct Band {
     cover: Option<(String, ID2D1Bitmap)>,
 }
 
-fn taskbar() -> Option<HWND> {
+/// The main taskbar.
+fn main_taskbar() -> Option<HWND> {
     unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
+}
+
+/// The other displays' taskbars: there are some when Windows shows the taskbar on all displays.
+fn other_taskbars() -> impl Iterator<Item = HWND> {
+    let next = |after| unsafe { FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()).ok().filter(|h| !h.is_invalid()) };
+    std::iter::successors(next(None), move |&h| next(Some(h)))
+}
+
+/// The taskbar for a widget that belongs on `home`: that display's, or else the main one.
+fn taskbar(home: &str) -> Option<HWND> {
+    let other = if home.is_empty() { None } else { other_taskbars().find(|&t| display_of(t) == home) };
+    other.or_else(main_taskbar)
+}
+
+fn monitor_of(h: HWND) -> HMONITOR {
+    unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }
+}
+
+/// A name for the display `tray` is on that stays the same when displays come and go: the
+/// monitor's device path, or what Windows calls the display when it has none.
+fn display_of(tray: HWND) -> String {
+    let text = |s: &[u16]| String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]);
+    unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor_of(tray), &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            return String::new();
+        }
+        let mut dev = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        let found = EnumDisplayDevicesW(PCWSTR(mi.szDevice.as_ptr()), 0, &mut dev, EDD_GET_DEVICE_INTERFACE_NAME).as_bool();
+        let path = if found { text(&dev.DeviceID) } else { String::new() };
+        if path.is_empty() { text(&mi.szDevice) } else { path }
+    }
+}
+
+fn scale_of(tray: HWND) -> f32 {
+    match unsafe { GetDpiForWindow(tray) } {
+        0 => 1.0,
+        dpi => dpi as f32 / 96.0,
+    }
 }
 
 impl Band {
     /// Creates the widget inside the taskbar, hidden until placed. None if there is no taskbar.
     /// `notify` gets message `msg` when a lookup of the taskbar's buttons has finished; then call
-    /// `take_buttons`. `saved` is where it was dragged to before, from `left_dip`.
-    pub fn create(inst: HINSTANCE, notify: HWND, msg: u32, saved: Option<u32>) -> Option<Band> {
+    /// `take_buttons`. `saved` and `home` are where it was dragged to before, from `left_dip` and `home`.
+    pub fn create(inst: HINSTANCE, notify: HWND, msg: u32, saved: Option<u32>, home: String) -> Option<Band> {
         let notify = (notify, msg);
-        let tray = taskbar()?;
+        let tray = taskbar(&home)?;
         unsafe {
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -195,6 +245,8 @@ impl Band {
             let mut b = Band {
                 hwnd,
                 tray,
+                home,
+                since: Instant::now(),
                 left: None,
                 want: None,
                 saved,
@@ -206,13 +258,14 @@ impl Band {
                 scanner: start_scanner(),
                 notify,
                 size: (1, 1),
-                scale: 1.0,
+                scale: scale_of(tray),
                 hover: None,
                 mode: Mode::Idle,
                 liked: false,
                 press: None,
                 dragging: false,
                 glide: None,
+                landing: false,
                 tracking: false,
                 surface: None,
                 cover: None,
@@ -222,16 +275,18 @@ impl Band {
         }
     }
 
-    /// Puts the window inside the taskbar, again after Explorer restarted.
+    /// Puts the window inside the taskbar it belongs in, again after Explorer restarted or when its
+    /// display's taskbar came or went.
     pub fn attach(&mut self) {
-        let Some(tray) = taskbar() else { return };
-        self.tray = tray;
-        unsafe {
-            let style = (GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & !WS_POPUP.0) | WS_CHILD.0 | WS_CLIPSIBLINGS.0;
-            SetWindowLongW(self.hwnd, GWL_STYLE, style as i32);
-            let _ = SetParent(self.hwnd, Some(tray));
+        let Some(tray) = taskbar(&self.home) else { return };
+        if tray != self.tray {
+            // Hidden until that taskbar's buttons are known, then in the same place there.
+            self.saved = self.left_dip().or(self.saved);
+            self.want = None;
+            self.hide();
+            self.since = Instant::now();
         }
-        self.rescan = true;
+        self.enter(tray);
         if !self.in_taskbar() {
             // Outside the taskbar its taskbar coordinates would be screen coordinates, and it
             // would show at the top of the screen. Hidden instead: the tray icon stands in, and
@@ -242,16 +297,32 @@ impl Band {
         }
     }
 
-    /// Whether the widget is inside the current taskbar. It isn't when Windows refused to put it
-    /// there, or when the taskbar was made again without it.
+    fn enter(&mut self, tray: HWND) {
+        if tray != self.tray {
+            self.tray = tray;
+            self.buttons = None;
+            self.windows_seen.clear();
+            self.scale = scale_of(tray);
+        }
+        self.rescan = true;
+        unsafe {
+            let style = (GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & !WS_POPUP.0) | WS_CHILD.0 | WS_CLIPSIBLINGS.0;
+            SetWindowLongW(self.hwnd, GWL_STYLE, style as i32);
+            let _ = SetParent(self.hwnd, Some(tray));
+        }
+    }
+
+    /// Whether the widget is inside the taskbar it belongs in. It isn't when Windows refused to put
+    /// it there, when the taskbar was made again without it, or when its display's came or went.
     pub fn in_taskbar(&self) -> bool {
-        taskbar().is_some_and(|t| unsafe { GetParent(self.hwnd) }.is_ok_and(|p| p == t))
+        taskbar(&self.home).is_some_and(|t| unsafe { GetParent(self.hwnd) }.is_ok_and(|p| p == t))
     }
 
     fn hide(&mut self) {
         self.left = None;
         self.dragging = false;
         self.press = None;
+        self.landing = false;
         self.settled();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -268,11 +339,17 @@ impl Band {
         self.buttons.is_some()
     }
 
-    /// A lookup finished: use its buttons. True if there were new ones.
+    /// A lookup finished: use its buttons. True if there were new ones for this taskbar.
     pub fn take_buttons(&mut self) -> bool {
-        let Some(found) = FOUND.lock().ok().and_then(|mut f| f.take()) else { return false };
+        let Some((tray, found)) = FOUND.lock().ok().and_then(|mut f| f.take()) else { return false };
+        if tray != self.tray.0 as isize {
+            return false;
+        }
         self.buttons = Some(found);
         self.dirty = true;
+        if std::mem::take(&mut self.landing) {
+            self.land();
+        }
         true
     }
 
@@ -327,6 +404,11 @@ impl Band {
     /// Whether it has found its place in the taskbar and shown itself.
     pub fn placed(&self) -> bool {
         self.left.is_some() && self.in_taskbar()
+    }
+
+    /// Whether it was put into this taskbar less than `time` ago, and may still be finding its place.
+    pub fn arrived_within(&self, time: Duration) -> bool {
+        self.since.elapsed() < time
     }
 
     /// The widget's rectangle on screen, for placing the flyout above it.
@@ -439,8 +521,7 @@ impl Band {
                 return;
             }
         }
-        let dpi = unsafe { GetDpiForWindow(self.tray) };
-        self.scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        self.scale = scale_of(self.tray);
         let s = self.scale;
         let tray = self.tray_client();
         let h = (tray.bottom - tray.top).max(1);
@@ -457,13 +538,15 @@ impl Band {
         if self.rescan {
             self.ask_for_buttons();
         }
-        // Shown only once the buttons are known, so it never appears on top of them first.
-        if self.buttons.is_none() {
+        // Shown only once the buttons are known, so it never appears on top of them first (except
+        // where a drag has put it).
+        let held = self.dragging || self.landing || self.glide.is_some();
+        if self.buttons.is_none() && !held {
             return;
         }
         let wait = self.other_dragging();
         let left = match self.left {
-            Some(l) if self.dragging || self.glide.is_some() || wait || (!self.dirty && w == self.placed_w) => l,
+            Some(l) if held || wait || (!self.dirty && w == self.placed_w) => l,
             _ => self.free_spot(self.want.unwrap_or(0), w),
         };
         self.dirty = wait;
@@ -479,7 +562,8 @@ impl Band {
         self.draw(g, now, shown, cover_px, style, w_dip, h as f32 / s);
     }
 
-    /// How far right a drag may take it: up to the notification area.
+    /// How far right a drag may take it: up to the notification area. (On other displays that has no
+    /// window; there the clock is one of the buttons it keeps clear of once let go.)
     fn furthest(&self) -> i32 {
         let end = unsafe {
             let mut r = RECT::default();
@@ -494,10 +578,52 @@ impl Band {
     /// Lifts the widget: above everything it may cross.
     fn lift(&mut self) {
         self.dragging = true;
+        self.landing = false;
         self.hover = None;
+        self.settle_on(self.tray);
         unsafe {
             let _ = SetPropW(self.hwnd, MOVING, Some(HANDLE(self.hwnd.0)));
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// From now on it belongs in `tray`.
+    fn settle_on(&mut self, tray: HWND) {
+        self.home = if main_taskbar() == Some(tray) { String::new() } else { display_of(tray) };
+    }
+
+    /// The other display's taskbar a drag has reached: the pointer is on that taskbar, or further
+    /// into that display than a taskbar's height (with one display above another, the pointer strays
+    /// a little over the edge while dragging along the taskbar).
+    fn reached(&self, p: POINT) -> Option<HWND> {
+        unsafe {
+            let (here, there) = (monitor_of(self.tray), MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST));
+            if here == there {
+                return None;
+            }
+            let tray = other_taskbars().chain(main_taskbar()).find(|&t| t != self.tray && monitor_of(t) == there)?;
+            let (mut bar, mut mi) = (RECT::default(), MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() });
+            let _ = GetWindowRect(tray, &mut bar);
+            let _ = GetMonitorInfoW(here, &mut mi);
+            let m = mi.rcMonitor;
+            let past = (m.left - p.x).max(p.x - m.right).max(m.top - p.y).max(p.y - m.bottom);
+            (PtInRect(&bar, p).as_bool() || past > self.size.1).then_some(tray)
+        }
+    }
+
+    /// Takes a dragged widget into another taskbar, held at the same point under the pointer.
+    fn cross(&mut self, tray: HWND, p: POINT) {
+        let Some((start, left0, hit)) = self.press else { return };
+        let grab = self.to_client(start.x, 0).0 - left0;
+        let grab = (grab as f32 * scale_of(tray) / self.scale).round() as i32;
+        self.enter(tray);
+        self.settle_on(tray);
+        self.press = Some((p, self.to_client(p.x, 0).0 - grab, hit));
+        self.left = None; // the same number is another place here
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // Changing its parent can take the mouse from it.
+            SetCapture(self.hwnd);
         }
     }
 
@@ -505,6 +631,11 @@ impl Band {
     /// Windows' animations are off).
     fn land(&mut self) {
         let from = self.left.unwrap_or(0);
+        if self.buttons.is_none() {
+            self.want = Some(from);
+            self.landing = true;
+            return;
+        }
         let to = self.free_spot(from, self.size.0);
         self.want = Some(to);
         self.hover = None;
@@ -547,6 +678,16 @@ impl Band {
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, left, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    }
+
+    /// Its taskbar's scale, for asking for a cover in the right size.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// The display it was dragged to, for saving; empty for the main taskbar.
+    pub fn home(&self) -> &str {
+        &self.home
     }
 
     /// Where it was dragged to, in layout units, for saving.
@@ -628,7 +769,7 @@ impl Band {
             }
             if let Ok(p) = Paint::new(rt, g) {
                 let cover = self.cover.as_ref().filter(|(u, _)| u == url).map(|(_, b)| b);
-                let look = Look { style, mode: self.mode, liked: self.liked, hover: self.hover, pressed: self.press.map(|(_, _, h)| h), dragging: self.dragging || self.glide.is_some() };
+                let look = Look { style, mode: self.mode, liked: self.liked, hover: self.hover, pressed: self.press.map(|(_, _, h)| h), dragging: self.dragging || self.landing || self.glide.is_some() };
                 paint(&p, &look, now, cover, &shown.title, &shown.sub, w, h);
             }
             if rt.EndDraw(None, None).is_err() {
@@ -654,15 +795,18 @@ impl Band {
         }
         if let Some((start, left0, _)) = self.press {
             let slop = (DRAG_SLOP as f32 * self.scale).round() as i32;
-            let lifted = !self.dragging && (screen.x - start.x).abs() > slop;
+            let reached = self.reached(screen);
+            let lifted = !self.dragging && ((screen.x - start.x).abs() > slop || reached.is_some());
             if lifted {
                 self.lift();
             }
-            if self.dragging {
-                self.move_to((left0 + screen.x - start.x).clamp(0, self.furthest()));
+            if let Some(tray) = reached {
+                self.cross(tray, screen);
             }
-            if lifted || self.dragging {
-                return lifted;
+            if self.dragging {
+                let (start, left0, _) = self.press.unwrap_or((start, left0, Hit::Open));
+                self.move_to((left0 + screen.x - start.x).clamp(0, self.furthest()));
+                return lifted || reached.is_some();
             }
         }
         let h = self.under(x, screen);
@@ -696,7 +840,7 @@ impl Band {
     pub fn mouse_down(&mut self, x: i32, screen: POINT) {
         self.press = Some((screen, self.left.unwrap_or(0), self.hit(x)));
         // Caught in mid-glide, the drag goes on from here.
-        self.dragging = self.glide.take().is_some();
+        self.dragging = self.glide.take().is_some() | std::mem::take(&mut self.landing);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_GLIDE);
             SetCapture(self.hwnd);
@@ -877,8 +1021,9 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
 /// Automation then, or Aux would keep clear of itself.
 pub static LOOKING: AtomicBool = AtomicBool::new(false);
 
-/// The last lookup's buttons, handed from the worker thread to the UI thread.
-static FOUND: Mutex<Option<Vec<(i32, i32)>>> = Mutex::new(None);
+/// The last lookup's taskbar and its buttons, handed from the worker thread to the UI thread.
+#[allow(clippy::type_complexity)]
+static FOUND: Mutex<Option<(isize, Vec<(i32, i32)>)>> = Mutex::new(None);
 
 /// Starts the thread that looks up the taskbar's buttons. UI Automation must not be called from
 /// the thread that owns the widget: the widget is inside the taskbar it searches, so the search
@@ -903,7 +1048,7 @@ fn start_scanner() -> Option<Sender<(isize, isize)>> {
                 let spans = button_spans(&uia, tray);
                 LOOKING.store(false, Ordering::SeqCst);
                 if let Ok(mut f) = FOUND.lock() {
-                    *f = Some(spans);
+                    *f = Some((job.0, spans));
                 }
                 let _ = PostMessageW(Some(notify), crate::WM_BUTTONS, WPARAM(0), LPARAM(0));
             }

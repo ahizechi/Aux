@@ -328,7 +328,7 @@ public static class AuxDriver {
                 SetThreadDesktop(desk);
                 shellTid = GetCurrentThreadId();
                 IntPtr inst = GetModuleHandleW(null);
-                foreach (string cls in new[] { "Shell_TrayWnd", "TrayNotifyWnd", "Windows.UI.Composition.DesktopWindowContentBridge" }) {
+                foreach (string cls in new[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "TrayNotifyWnd", "Windows.UI.Composition.DesktopWindowContentBridge" }) {
                     var c = new WNDCLASSEX { cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEX)), lpfnWndProc = defProc, hInstance = inst, lpszClassName = cls };
                     RegisterClassExW(ref c);
                 }
@@ -371,9 +371,42 @@ public static class AuxDriver {
         return t;
     }
 
-    static string Span(IntPtr h) {
+    /// Another display's taskbar, as Windows makes it: buttons in the middle and, in place of the
+    /// notification area, a clock that is only a button near the right edge.
+    static IntPtr tray2;
+    static readonly List<IntPtr> buttons2 = new List<IntPtr>();
+    delegate bool MonitorProc(IntPtr m, IntPtr dc, ref RECT r, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorProc f, IntPtr l);
+
+    static string MakeSecondTaskbar() {
+        var at = new RECT(); bool found = false;
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr m, IntPtr dc, ref RECT r, IntPtr l) => {
+            if (!found && (r.L != 0 || r.T != 0)) { at = r; found = true; } // the main one is at 0, 0
+            return true;
+        }, IntPtr.Zero);
+        if (!found) return "{\"display\":false}";
+        if (tray2 != IntPtr.Zero) DestroyWindow(tray2);
+        IntPtr inst = GetModuleHandleW(null);
+        int w = at.R - at.L;
+        tray2 = CreateWindowExW(0x80, "Shell_SecondaryTrayWnd", "", WS_POPUP | WS_VISIBLE, at.L, at.B - TASKBAR_H, w, TASKBAR_H, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
+        if (tray2 == IntPtr.Zero) throw new Exception("couldn't make the second taskbar (" + Marshal.GetLastWin32Error() + ")");
+        IntPtr back = CreateWindowExW(0, "Windows.UI.Composition.DesktopWindowContentBridge", "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, w, TASKBAR_H, tray2, IntPtr.Zero, inst, IntPtr.Zero);
+        buttons2.Clear();
+        int x0 = w / 2 - BUTTONS * BUTTON_W / 2;
+        for (int i = 0; i <= BUTTONS; i++) {
+            bool clock = i == BUTTONS;
+            buttons2.Add(CreateWindowExW(0, "BUTTON", clock ? "Clock" : "App " + (i + 1), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, clock ? w - 78 : x0 + i * BUTTON_W, 0, clock ? 70 : BUTTON_W, TASKBAR_H, tray2, IntPtr.Zero, inst, IntPtr.Zero));
+        }
+        SetWindowPos(back, (IntPtr)1, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        var b = new StringBuilder("{\"display\":true,\"screen\":[" + at.L + "," + at.T + "," + at.R + "," + at.B + "],\"width\":" + w + ",\"buttons\":[");
+        for (int i = 0; i < buttons2.Count; i++) b.Append(i > 0 ? "," : "").Append(Span(buttons2[i], tray2));
+        return b.Append("]}").ToString();
+    }
+
+    static string Span(IntPtr h) { return Span(h, tray); }
+    static string Span(IntPtr h, IntPtr bar) {
         RECT r; GetWindowRect(h, out r);
-        var a = new POINT(r.L, r.T); ScreenToClient(tray, ref a);
+        var a = new POINT(r.L, r.T); ScreenToClient(bar, ref a);
         return "[" + a.X + "," + (a.X + r.R - r.L) + "]";
     }
 
@@ -385,9 +418,9 @@ public static class AuxDriver {
     }
 
     static IntPtr Band(uint pid) {
-        if (tray != IntPtr.Zero && IsWindow(tray)) {
+        foreach (IntPtr bar in new[] { tray, tray2 }) if (bar != IntPtr.Zero && IsWindow(bar)) {
             IntPtr c = IntPtr.Zero;
-            while ((c = FindWindowExW(tray, c, "AuxBand", null)) != IntPtr.Zero) if (Pid(c) == pid) return c;
+            while ((c = FindWindowExW(bar, c, "AuxBand", null)) != IntPtr.Zero) if (Pid(c) == pid) return c;
         }
         return Find("AuxBand", pid);
     }
@@ -405,14 +438,15 @@ public static class AuxDriver {
         IntPtr b = Band(pid);
         if (b == IntPtr.Zero) return "{\"found\":false}";
         RECT r; GetWindowRect(b, out r);
-        bool inTaskbar = tray != IntPtr.Zero && GetParent(b) == tray;
+        IntPtr bar = GetParent(b);
+        bool inTaskbar = bar != IntPtr.Zero && (bar == tray || bar == tray2);
         bool visible = IsWindowVisible(b);
-        var s = new StringBuilder("{\"found\":true,\"inTaskbar\":" + B(inTaskbar) + ",\"visible\":" + B(visible) +
+        var s = new StringBuilder("{\"found\":true,\"inTaskbar\":" + B(inTaskbar) + ",\"display\":" + (!inTaskbar ? 0 : bar == tray ? 1 : 2) + ",\"visible\":" + B(visible) +
             ",\"screen\":[" + r.L + "," + r.T + "," + r.R + "," + r.B + "]");
         if (inTaskbar) {
-            var a = new POINT(r.L, r.T); ScreenToClient(tray, ref a);
+            var a = new POINT(r.L, r.T); ScreenToClient(bar, ref a);
             var mid = new POINT(a.X + (r.R - r.L) / 2, a.Y + (r.B - r.T) / 2);
-            bool top = ChildWindowFromPointEx(tray, mid, 1) == b; // CWP_SKIPINVISIBLE
+            bool top = ChildWindowFromPointEx(bar, mid, 1) == b; // CWP_SKIPINVISIBLE
             // Across the chip: the 4-unit margin on each side (room for the drag shadow) is
             // see-through, and clicks there go to the taskbar.
             int inset = (int)Math.Ceiling(4 * GetDpiForWindow(b) / 96.0) + 1, hits = 0;
@@ -458,6 +492,35 @@ public static class AuxDriver {
         bool held = GetGUIThreadInfo(GetWindowThreadProcessId(b, out owner), ref gui) && gui.capture == b;
         GetWindowRect(b, out r);
         Send(b, WM_LBUTTONUP, IntPtr.Zero, L(startX + dx - r.L, y));
+        Settled(b);
+        string info = BandInfo(pid);
+        return info.Substring(0, info.Length - 1) + ",\"held\":" + B(held) + ",\"path\":[" + path + "]}";
+    }
+
+    /// Presses the widget in its middle and takes the pointer in a straight line to each of `points` on
+    /// the screen, then lets go. `path` is [display, where the pointer is on the widget, 0 to 1] after
+    /// each step, `held` whether it had the mouse at every one.
+    static string DragTo(uint pid, int[] points) {
+        IntPtr b = MustBand(pid);
+        RECT r; GetWindowRect(b, out r);
+        int px = (r.L + r.R) / 2, py = (r.T + r.B) / 2;
+        Send(b, WM_MOUSEMOVE, IntPtr.Zero, L(px - r.L, py - r.T));
+        Send(b, WM_LBUTTONDOWN, (IntPtr)1, L(px - r.L, py - r.T));
+        var path = new StringBuilder(); bool held = true;
+        for (int i = 0; i + 1 < points.Length; i += 2) {
+            int x0 = px, y0 = py;
+            for (int k = 1; k <= 12; k++) {
+                GetWindowRect(b, out r);
+                px = x0 + (points[i] - x0) * k / 12; py = y0 + (points[i + 1] - y0) * k / 12;
+                Send(b, WM_MOUSEMOVE, (IntPtr)1, L(px - r.L, py - r.T));
+                GetWindowRect(b, out r);
+                path.Append(path.Length > 0 ? "," : "").Append("[" + (GetParent(b) == tray2 ? 2 : 1) + "," + ((px - r.L) / (double)(r.R - r.L)).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture) + "]");
+                uint owner; var gui = new GUITHREADINFO(); gui.size = Marshal.SizeOf(typeof(GUITHREADINFO));
+                held &= GetGUIThreadInfo(GetWindowThreadProcessId(b, out owner), ref gui) && gui.capture == b;
+            }
+        }
+        GetWindowRect(b, out r);
+        Send(b, WM_LBUTTONUP, IntPtr.Zero, L(px - r.L, py - r.T));
         Settled(b);
         string info = BandInfo(pid);
         return info.Substring(0, info.Length - 1) + ",\"held\":" + B(held) + ",\"path\":[" + path + "]}";
@@ -611,6 +674,7 @@ public static class AuxDriver {
                 if (!IsWindowVisible(panel)) return "{\"visible\":false}";
                 return Tree(Root());
             }
+            case "panelrect": { RECT at; GetWindowRect(panel, out at); return "{\"visible\":" + B(IsWindowVisible(panel)) + ",\"screen\":[" + at.L + "," + at.T + "," + at.R + "," + at.B + "]}"; }
             case "press": Root().accDoDefaultAction(int.Parse(arg)); return "{\"ok\":true}";
             case "focus": SendMessageW(panel, WM_ACCESS_FOCUS, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
             case "key": SendMessageW(panel, WM_KEYDOWN, (IntPtr)int.Parse(arg), IntPtr.Zero); return "{\"ok\":true}";
@@ -685,7 +749,10 @@ public static class AuxDriver {
             }
             case "creddelete": CredDeleteW(arg, 1, 0); return "{\"ok\":true}";
             case "taskbar": return OnShell(() => { if (tray != IntPtr.Zero) DestroyWindow(tray); tray = MakeTaskbar(); return TaskbarInfo(); });
-            case "notaskbar": return OnShell(() => { if (tray != IntPtr.Zero) DestroyWindow(tray); tray = IntPtr.Zero; return "{\"ok\":true}"; });
+            case "taskbar2": return OnShell(() => MakeSecondTaskbar());
+            case "notaskbar2": return OnShell(() => { if (tray2 != IntPtr.Zero) DestroyWindow(tray2); tray2 = IntPtr.Zero; return "{\"ok\":true}"; });
+            case "dragto": return DragTo(uint.Parse(args[0]), Array.ConvertAll(args[1].Split(','), int.Parse));
+            case "notaskbar": return OnShell(() => { if (tray2 != IntPtr.Zero) DestroyWindow(tray2); tray2 = IntPtr.Zero; if (tray != IntPtr.Zero) DestroyWindow(tray); tray = IntPtr.Zero; return "{\"ok\":true}"; });
             // Explorer restarting: the taskbar (and every window in it) goes, a new one is made,
             // and programs are told with the TaskbarCreated message.
             case "taskbar-restart": {

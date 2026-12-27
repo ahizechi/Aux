@@ -136,6 +136,15 @@ fn set_str(name: &str, v: &str) {
     }
 }
 
+/// The display whose taskbar the widget was dragged to (band.rs), empty for the main one.
+pub fn band_display() -> String {
+    get_str("BandDisplay")
+}
+
+pub fn set_band_display(display: &str) {
+    set_str("BandDisplay", display);
+}
+
 /// The Client ID of the person's own Spotify developer app ("" until the setup page has one).
 pub fn client_id() -> String {
     get_str("ClientId")

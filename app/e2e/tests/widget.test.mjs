@@ -186,6 +186,99 @@ test('dragged across another program’s widget and let go on it, Aux settles be
   assert.deepEqual(await t.driver.cmd('neighbour'), { span: other.span, front: true });
 });
 
+// ---- The taskbar on another display ("Show my taskbar on all displays") -------------------------
+
+/// Makes that taskbar on this PC's second display. Without one there is nowhere to put it.
+async function secondTaskbar(ctx) {
+  const second = await t.driver.cmd('taskbar2');
+  if (!second.display) ctx.skip('needs a second display');
+  return second.display && { ...second, y: second.screen[3] - 24, at: x => second.screen[0] + x };
+}
+const mainY = b => (b.screen[1] + b.screen[3]) / 2;
+
+test('dragged onto another display’s taskbar, the widget goes into it, stays there after a restart, and can be dragged back', async ctx => {
+  const second = await secondTaskbar(ctx);
+  if (!second) return;
+  let app = await t.start();
+  const before = await reachable(app, 'at start');
+  const w = width(before);
+  assert.equal(before.display, 1, 'it starts on the main taskbar');
+
+  const over = await app.dragTo(second.at(300), second.y);
+  assert.equal(over.display, 2, 'it should be in the other taskbar');
+  assert.ok(over.held, 'it lost the mouse on the way');
+  assert.ok(over.path.some(([d]) => d === 1) && over.path.at(-1)[0] === 2);
+  // Near the taskbar's end the widget stops at the edge; from there on it is held where it was taken.
+  const held = over.path.filter(([d]) => d === 2).map(([, at]) => at);
+  assert.ok(held.every(at => at < 0.52) && Math.abs(held.at(-1) - 0.5) < 0.02, `the pointer slid along it: ${JSON.stringify(over.path)}`);
+  assert.ok(Math.abs(over.left - (300 - w / 2)) <= 1, `dropped at ${300 - w / 2}, it is at ${over.left}`);
+  await reachable(app, 'in the other taskbar');
+  await until(() => regValue('BandDisplay'), 'the display to be saved');
+
+  await app.clickBand(20);
+  const open = await until(async () => { const p = await t.driver.cmd('panelrect'); return p.visible && p; }, 'the flyout to open');
+  const [l, top, r, bottom] = second.screen;
+  assert.ok(open.screen[0] >= l && open.screen[1] >= top && open.screen[2] <= r && open.screen[3] <= bottom, `the flyout opened at [${open.screen}], off the display [${second.screen}]`);
+
+  app = await t.restart();
+  const again = await reachable(app, 'after a restart');
+  assert.deepEqual([again.display, again.left], [2, over.left], 'it forgot where it was');
+
+  const back = await app.dragTo(second.at(200), second.y, 200, mainY(before));
+  assert.equal(back.display, 1, 'it should be back in the main taskbar');
+  assert.ok(back.held);
+  assert.ok(Math.abs(back.left - (200 - w / 2)) <= 1, `dropped at ${200 - w / 2}, it is at ${back.left}`);
+  await until(() => !regValue('BandDisplay'), 'the main taskbar to be saved');
+});
+
+test('let go over another taskbar’s buttons or its clock, the widget settles beside them', async ctx => {
+  const second = await secondTaskbar(ctx);
+  if (!second) return;
+  const app = await t.start();
+  await reachable(app, 'at start');
+  const [first] = second.buttons, clock = second.buttons.at(-1);
+  for (const target of [first[0] + 30, clock[0] + 30]) {
+    const b = await app.dragTo(second.at(target), second.y);
+    assert.equal(b.display, 2);
+    for (const button of second.buttons) assert.ok(!overlaps([b.left, b.right], button), `[${b.left}, ${b.right}] covers [${button}]`);
+    await reachable(app, 'beside them');
+    await sleep(800);
+    assert.equal((await app.band()).left, b.left, 'it moved again after it had settled');
+    await until(() => Math.abs(Number(regValue('BandX')) * width(b) / 180 - b.left) <= 1, 'the place it settled at to be saved');
+  }
+});
+
+test('when its display’s taskbar goes, the widget comes to the main one, and goes back when that returns', async ctx => {
+  const second = await secondTaskbar(ctx);
+  if (!second) return;
+  const app = await t.start();
+  await reachable(app, 'at start');
+  const { left } = await app.dragTo(second.at(300), second.y);
+  for (const round of ['once', 'twice']) {
+    await t.driver.cmd('notaskbar2');
+    const main = await reachable(app, `in the main taskbar ${round}`, 12_000);
+    assert.equal(main.display, 1);
+    for (const button of t.taskbar.buttons) assert.ok(!overlaps([main.left, main.right], button));
+    assert.ok(regValue('BandDisplay'), 'it forgot the display it was left on');
+    await t.driver.cmd('taskbar2');
+    const back = await until(async () => { const b = await app.band(); return b.display === 2 && b.visible && b; }, `the widget to go back ${round}`, { timeout: 12_000 });
+    assert.equal(back.left, left, 'not where it was');
+  }
+});
+
+test('a pointer that strays a little over the display’s edge doesn’t take the widget to the other display', async ctx => {
+  const second = await secondTaskbar(ctx);
+  if (!second) return;
+  const app = await t.start();
+  const b = await reachable(app, 'at start');
+  const [l, top, r, bottom] = second.screen;
+  // Just over the edge the two displays share, away from the other taskbar.
+  const main = t.taskbar.width;
+  const p = l >= main ? [l + 20, top + 100] : r <= 0 ? [r - 20, top + 100] : top > 0 ? [l + 100, top + 20] : [l + 100, bottom - 20];
+  const moved = await app.dragTo(...p, 200, mainY(b));
+  assert.ok(moved.path.every(([d]) => d === 1), JSON.stringify(moved.path));
+});
+
 test('dragging the widget closes the flyout instead of leaving it behind', async () => {
   const app = await t.start();
   await app.placed();

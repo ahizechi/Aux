@@ -173,7 +173,6 @@ struct App {
     /// When the player page was last started.
     engine_at: Instant,
     /// When the taskbar widget was created.
-    band_at: Instant,
     tip: String,
     /// Where the next flyout opens, when not at the tray icon (the taskbar widget).
     anchor_at: Option<POINT>,
@@ -1167,8 +1166,7 @@ fn band_act(app: &mut App, hit: band::Hit) {
 fn sync_band(app: &mut App) {
     if app.band.as_ref().is_none_or(|b| !b.alive()) {
         let saved = store::get_u32("BandX", u32::MAX);
-        app.band = band::Band::create(app.inst, app.main, WM_BUTTONS, (saved != u32::MAX).then_some(saved));
-        app.band_at = Instant::now();
+        app.band = band::Band::create(app.inst, app.main, WM_BUTTONS, (saved != u32::MAX).then_some(saved), store::band_display());
         unsafe {
             SetTimer(Some(app.main), T_WATCH, 3000, None);
         }
@@ -1178,7 +1176,7 @@ fn sync_band(app: &mut App) {
         }
     }
     let shown = band_shows(app);
-    let px = (COVER_DIP * unsafe { GetDpiForSystem() } as f32 / 96.0).ceil() as u32;
+    let px = (COVER_DIP * app.band.as_ref().map_or(1.0, |b| b.scale())).ceil() as u32;
     app.ui.request_cover(&shown.img, px);
     let cover = app.ui.images.get(&shown.img).filter(|i| !i.px.is_empty()).map(|i| (i.size, i.px.as_slice()));
     if let Some(b) = app.band.as_mut() {
@@ -1187,7 +1185,7 @@ fn sync_band(app: &mut App) {
     }
     // The widget is placed once the taskbar's buttons are known (so it never covers them). If
     // that takes too long, or it can't be made, the tray icon stands in so the app can be opened.
-    let placed = app.band.as_ref().is_some_and(|b| b.alive() && (b.placed() || app.band_at.elapsed() < BAND_GRACE));
+    let placed = app.band.as_ref().is_some_and(|b| b.alive() && (b.placed() || b.arrived_within(BAND_GRACE)));
     set_tray(app, !placed);
     flush_images(app);
     unsafe {
@@ -1270,8 +1268,10 @@ fn remember_last(app: &mut App) {
 }
 
 fn save_band_place(app: &App) {
-    if let Some(x) = app.band.as_ref().and_then(|b| b.left_dip()) {
+    let Some(b) = app.band.as_ref() else { return };
+    if let Some(x) = b.left_dip() {
         store::set_u32("BandX", x);
+        store::set_band_display(b.home());
     }
 }
 
@@ -2240,7 +2240,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             WM_BUTTONS => {
                 with(|a| {
+                    let landing = a.band.as_ref().is_some_and(|b| b.landing);
                     if a.band.as_mut().is_some_and(|b| b.take_buttons()) {
+                        if landing {
+                            save_band_place(a); // only now is it known where that is
+                        }
                         sync_band(a);
                     }
                 });
@@ -2869,7 +2873,6 @@ fn main() {
             skip_to: None,
             ahead: Ahead::default(),
             engine_at: Instant::now(),
-            band_at: Instant::now(),
             tip: String::new(),
             anchor_at: None,
             inst,
